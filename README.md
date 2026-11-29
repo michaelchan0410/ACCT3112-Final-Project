@@ -40,15 +40,14 @@ The final sample contains 24,154 firm-year observations from 4,333 U.S. companie
    - Profitability
    - Momentum
    - Industry and year effects
-6. Perform additional tests using patent citations, risk-adjusted returns, profitability forecasts, and predictive models. 【2-d39674】
-
+6. Perform additional tests using patent citations, risk-adjusted returns, profitability forecasts, and predictive models.
 ## Main Findings
 
-- High-patent firms outperformed firms without patents by approximately 8.1 percentage points per year. 【2-d39674】【3-919ac6】
-- After controlling for firm characteristics, the return advantage remained approximately 5.4 percentage points. 【2-d39674】【3-919ac6】
-- Risk-adjusted returns remained positive, suggesting that standard risk factors cannot fully explain the effect. 【2-d39674】
-- Patent citations did not provide additional explanatory power beyond patent counts. 【2-d39674】
-- Evidence that investors systematically misprice innovation is mixed. The effect weakens when the COVID-19 period is excluded and highly innovative firms do not generate higher future profitability. 【2-d39674】
+- High-patent firms outperformed firms without patents by approximately 8.1 percentage points per year.
+- After controlling for firm characteristics, the return advantage remained approximately 5.4 percentage points. 
+- Risk-adjusted returns remained positive, suggesting that standard risk factors cannot fully explain the effect.
+- Patent citations did not provide additional explanatory power beyond patent counts.
+- Evidence that investors systematically misprice innovation is mixed. The effect weakens when the COVID-19 period is excluded and highly innovative firms do not generate higher future profitability. 
 
 ## Repository Contents
 
