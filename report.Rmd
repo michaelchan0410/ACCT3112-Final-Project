@@ -1,0 +1,2444 @@
+---
+title: "Corporate Innovation and Stock Returns"
+subtitle: "Do companies with more patents earn higher future stock returns? ACCT 3112 Final Project, Group 4"
+author: "Chan Sze Chun, Yip Tin Heng Kent, Zhumabayeva Aisha"
+date: "1 December 2026"
+output:
+  bookdown::pdf_document2:
+    toc: true
+    toc_depth: 1
+    number_sections: true
+    fig_caption: true
+  bookdown::html_document2:
+    toc: true
+    toc_depth: 2
+    toc_float: true
+    number_sections: true
+    fig_caption: true
+fontsize: 11pt
+geometry: margin=1in
+linestretch: 1.15
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{dcolumn}
+  - \usepackage{float}
+  - \usepackage{threeparttable}
+  - \usepackage[section]{placeins}
+  - \renewcommand{\topfraction}{0.9}
+  - \renewcommand{\bottomfraction}{0.8}
+  - \renewcommand{\textfraction}{0.07}
+  - \renewcommand{\floatpagefraction}{0.85}
+  - \setcounter{topnumber}{3}
+  - \setcounter{totalnumber}{4}
+  - |
+    ```{=latex}
+    \makeatletter
+    \setlength{\@fptop}{0pt}
+    \makeatother
+    ```
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.pos = 'htbp',
+  fig.align = 'center',
+  fig.width = 7,
+  fig.height = 4.2,
+  out.width = '85%'
+)
+
+library(tidyverse)
+library(lubridate)
+library(fixest)
+library(car)
+library(stargazer)
+library(knitr)
+library(kableExtra)
+library(scales)
+library(pROC)
+
+tab_format <- if (knitr::is_latex_output()) 'latex' else 'html'
+tab_font <- if (knitr::is_latex_output()) 9 else NULL
+
+# Regression tables for the web version
+html_reg <- function(tab, caption, label, note) {
+  tab <- as.data.frame(tab)
+  if (!identical(rownames(tab), as.character(seq_len(nrow(tab))))) tab <- cbind(rownames(tab), tab)
+  tab[] <- lapply(tab, function(x) ifelse(grepl('^[-_ ]*$', as.character(x)), '', as.character(x)))
+  tab <- tab[apply(tab, 1, function(r) any(r != '')), ]
+  tab[] <- lapply(tab, function(x) gsub('\\\\&|&amp;', '&', x))
+  names(tab) <- c(' ', paste('Column', seq_len(ncol(tab) - 1)))
+  kable(tab, format = 'html', row.names = FALSE, caption = caption, label = label,
+        align = c('l', rep('c', ncol(tab) - 1))) %>%
+    kable_styling(full_width = FALSE) %>%
+    footnote(general = note)
+}
+
+# pct: 0.054 -> 5.4%, pts: 0.054 -> 5.4 (percentage points), num: 22958 -> 22,958
+pct <- function(x, d = 1) percent(x, accuracy = 10^-d)
+pts <- function(x, d = 1) formatC(100 * x, format = 'f', digits = d)
+num <- function(x, d = 0) formatC(x, format = 'f', digits = d, big.mark = ',')
+p_txt <- function(p) if (p < 0.001) 'p < 0.001' else paste0('p = ', formatC(p, format = 'f', digits = 3))
+p_fmt <- function(p) ifelse(p < 0.001, '< 0.001', formatC(p, format = 'f', digits = 3))
+
+navy <- '#1F2A5A'
+dark_red <- '#8B2F3C'
+pink <- '#C98A93'
+source_note <- 'Data from WRDS US Patents, Compustat and CRSP via WRDS.'
+
+theme_report <-
+  theme_classic() +
+  theme(plot.caption = element_text(hjust = 0, color = 'grey40'), legend.position = 'bottom')
+```
+
+```{r connect, eval = FALSE, include = FALSE}
+library(DBI)
+library(RPostgres)
+library(dbplyr)
+
+dir.create('Data', showWarnings = FALSE)
+
+wrds <-
+  dbConnect(
+    Postgres(),
+    host = 'wrds-pgdata.wharton.upenn.edu',
+    port = 9737,
+    sslmode = 'require',
+    dbname = 'wrds',
+    user = rstudioapi::showPrompt('WRDS', 'WRDS username'),
+    password = rstudioapi::askForPassword('WRDS password'),
+    bigint = 'numeric'
+  )
+```
+
+```{r dl-compustat, eval = FALSE, include = FALSE}
+# Fiscal 2009-2021: earlier years give lagged values, later years give future ROA
+comp <-
+  wrds %>%
+  tbl(in_schema('comp', 'funda')) %>%
+  filter(
+    fyear >= 2009,
+    fyear <= 2021,
+    indfmt == 'INDL',
+    datafmt == 'STD',
+    consol == 'C',
+    popsrc == 'D'
+  ) %>%
+  select(
+    gvkey, datadate, fyear, conm, sich, curcd,
+    at, xrd, ceq, csho, prcc_f, ib,
+    act, che, lct, dlc, txp, dp
+  ) %>%
+  collect
+
+saveRDS(comp, 'Data/comp.rds')
+```
+
+```{r dl-crsp, eval = FALSE, include = FALSE}
+msf <-
+  wrds %>%
+  tbl(in_schema('crsp', 'msf')) %>%
+  filter(date >= as.Date('2010-01-01'), date <= as.Date('2021-12-31')) %>%
+  select(permno, permco, date, ret, prc, shrout) %>%
+  collect
+
+saveRDS(msf, 'Data/msf.rds')
+
+# Value-weighted market return
+msi <-
+  wrds %>%
+  tbl(in_schema('crsp', 'msi')) %>%
+  filter(date >= as.Date('2010-01-01'), date <= as.Date('2021-12-31')) %>%
+  select(date, vwretd) %>%
+  collect
+
+saveRDS(msi, 'Data/msi.rds')
+
+# Share codes and exchanges
+msenames <-
+  wrds %>%
+  tbl(in_schema('crsp', 'msenames')) %>%
+  select(permno, namedt, nameendt, shrcd, exchcd) %>%
+  collect
+
+saveRDS(msenames, 'Data/msenames.rds')
+
+# Delisting returns
+msedelist <-
+  wrds %>%
+  tbl(in_schema('crsp', 'msedelist')) %>%
+  filter(dlstdt >= as.Date('2010-01-01'), dlstdt <= as.Date('2021-12-31')) %>%
+  select(permno, dlstdt, dlstcd, dlret) %>%
+  collect
+
+saveRDS(msedelist, 'Data/msedelist.rds')
+
+# CRSP-Compustat link table
+ccm <-
+  wrds %>%
+  tbl(in_schema('crsp', 'ccmxpf_lnkhist')) %>%
+  filter(linktype %in% c('LC', 'LU', 'LS'), linkprim %in% c('C', 'P')) %>%
+  mutate(linkenddt = coalesce(linkenddt, sql('current_date'))) %>%
+  select(gvkey, permno = lpermno, linkdt, linkenddt) %>%
+  collect
+
+saveRDS(ccm, 'Data/ccm.rds')
+```
+
+```{r dl-patents, eval = FALSE, include = FALSE}
+# Patent owners (gvkey) and grant dates, joined on the WRDS server
+pat_meta <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_meta'))
+
+pat_link <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_gvkey_linking'))
+
+# Utility patents only, distinct() because the link table repeats some pairs
+utility_linked <-
+  pat_link %>%
+  distinct(patnum, gvkey) %>%
+  inner_join(
+    pat_meta %>%
+      filter(ptype == 'utility') %>%
+      distinct(patnum, grantdate),
+    by = 'patnum'
+  )
+
+patents <- utility_linked %>% collect
+
+saveRDS(patents, 'Data/patents.rds')
+```
+
+```{r dl-missing-owners, eval = FALSE, include = FALSE}
+# Owner names with the most patents that lack a usable link (ee_role '02' = US company)
+pat_meta <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_meta'))
+pat_link <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_gvkey_linking'))
+
+comp_gvkeys_wrds <-
+  wrds %>%
+  tbl(in_schema('comp', 'funda')) %>%
+  filter(fyear >= 2009, fyear <= 2021, indfmt == 'INDL', datafmt == 'STD', consol == 'C', popsrc == 'D') %>%
+  distinct(gvkey)
+
+us_company_patents <-
+  pat_meta %>%
+  filter(ptype == 'utility', ee_role == '02') %>%
+  mutate(owner_name = toupper(ee_name)) %>%
+  select(patnum, owner_name)
+
+# (a) no gvkey at all
+no_link <-
+  us_company_patents %>%
+  anti_join(pat_link %>% distinct(patnum), by = 'patnum') %>%
+  count(owner_name) %>%
+  arrange(desc(n)) %>%
+  head(40) %>%
+  collect %>%
+  mutate(problem = 'no gvkey link')
+
+# (b) linked to a gvkey that is not in our Compustat data
+not_in_comp <-
+  us_company_patents %>%
+  inner_join(pat_link %>% distinct(patnum, gvkey), by = 'patnum') %>%
+  anti_join(comp_gvkeys_wrds, by = 'gvkey') %>%
+  count(gvkey, owner_name) %>%
+  arrange(desc(n)) %>%
+  head(40) %>%
+  collect %>%
+  mutate(problem = 'gvkey not in Compustat')
+
+missing_owners <- bind_rows(no_link, not_in_comp)
+
+saveRDS(missing_owners, 'Data/missing_owners.rds')
+```
+
+```{r dl-citations, eval = FALSE, include = FALSE}
+# Citations received, counted per company and month on the WRDS server
+pat_cites <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_citations'))
+
+cites_monthly <-
+  pat_cites %>%
+  filter(
+    cited_pat_country == 'US',  # foreign patents can share a US number
+    cited_pat_gdate >= as.Date('2011-01-01')
+  ) %>%
+  select(citing_patnum = patnum, cited_patnum, citing_date = grantdate) %>%
+  distinct() %>%
+  inner_join(
+    utility_linked %>%
+      select(patnum, gvkey),  # owner of the cited patent
+    by = c('cited_patnum' = 'patnum')
+  ) %>%
+  left_join(
+    pat_link %>%
+      distinct(patnum, gvkey) %>%
+      mutate(self_cite = 1L),  # 1 = self-citation
+    by = c('citing_patnum' = 'patnum', 'gvkey' = 'gvkey')
+  ) %>%
+  mutate(cite_year = year(citing_date), cite_month = month(citing_date)) %>%
+  group_by(gvkey, cite_year, cite_month) %>%
+  summarize(
+    n_cites = n(),
+    n_self_cites = sum(coalesce(self_cite, 0L), na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  collect
+
+saveRDS(cites_monthly, 'Data/cites_monthly.rds')
+```
+
+```{r dl-corrections, eval = FALSE, include = FALSE}
+# Owner-name pattern = parent company name in Compustat
+subs <- c(
+  '^MICROSOFT' = '^MICROSOFT CORP',
+  '^GOOGLE' = '^ALPHABET INC',
+  '^X DEVELOPMENT' = '^ALPHABET INC',
+  '^GM GLOBAL TECHNOLOGY' = '^GENERAL MOTORS CO$',
+  '^HEWLETT-PACKARD DEVELOPMENT' = '^HP INC',
+  '^HEWLETT PACKARD ENTERPRISE' = '^HEWLETT PACKARD ENTERPRISE',
+  '^AT&T' = '^AT&T INC',
+  '^SCHLUMBERGER' = '^SCHLUMBERGER',
+  '^VERIZON' = '^VERIZON COMMUNICATIONS',
+  '^3M ' = '^3M CO',
+  '^BOSTON SCIENTIFIC' = '^BOSTON SCIENTIFIC CORP',
+  '^CARDIAC PACEMAKERS' = '^BOSTON SCIENTIFIC CORP',
+  '^WESTERN DIGITAL' = '^WESTERN DIGITAL CORP',
+  '^SEMICONDUCTOR COMPONENTS INDUSTRIES' = '^ON SEMICONDUCTOR|^ONSEMI',
+  '^FORD GLOBAL TECHNOLOGIES' = '^FORD MOTOR CO',
+  '^DISNEY ENTERPRISES' = '^WALT DISNEY|^TWDC',
+  '^INTEL IP' = '^INTEL CORP',
+  '^ORACLE' = '^ORACLE CORP',
+  '^EXXONMOBIL' = '^EXXON MOBIL CORP',
+  '^DOLBY' = '^DOLBY LABORATORIES',
+  '^MERCK SHARP' = '^MERCK & CO',
+  '^KIMBERLY-CLARK' = '^KIMBERLY-CLARK CORP',
+  '^PALO ALTO RESEARCH CENTER' = '^XEROX',
+  '^ECOLAB' = '^ECOLAB INC',
+  '^ETHICON' = '^JOHNSON & JOHNSON',
+  '^COMCAST' = '^COMCAST CORP',
+  '^UOP LLC' = '^HONEYWELL INTERNATIONAL'
+)
+
+corrections <- tibble(pattern = names(subs), parent_regex = unname(subs))
+
+saveRDS(corrections, 'Data/corrections.rds')
+
+subsidiary_regex <- str_c(corrections$pattern, collapse = '|')
+
+pat_meta <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_meta'))
+
+pat_link <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_gvkey_linking'))
+
+pat_cites <- wrds %>% tbl(in_schema('wrdsapps_patents', 'uspatents_citations'))
+
+matched <-
+  pat_meta %>%
+  filter(ptype == 'utility') %>%
+  mutate(owner_name = toupper(ee_name)) %>%
+  filter(str_detect(owner_name, !!subsidiary_regex)) %>%
+  distinct(patnum, owner_name, grantdate)
+
+# NA = not linked by WRDS
+fix_patents <-
+  matched %>%
+  left_join(
+    pat_link %>%
+      distinct(patnum, gvkey) %>%
+      rename(wrds_gvkey = gvkey),
+    by = 'patnum'
+  ) %>%
+  collect
+
+saveRDS(fix_patents, 'Data/fix_patents.rds')
+
+fix_cites <-
+  pat_cites %>%
+  filter(cited_pat_country == 'US', cited_pat_gdate >= as.Date('2011-01-01')) %>%
+  select(citing_patnum = patnum, cited_patnum, citing_date = grantdate) %>%
+  distinct() %>%
+  semi_join(matched %>% select(patnum), by = c('cited_patnum' = 'patnum')) %>%
+  collect
+
+saveRDS(fix_cites, 'Data/fix_cites.rds')
+```
+
+```{r dl-ff, eval = FALSE, include = FALSE}
+ff3 <-
+  wrds %>%
+  tbl(in_schema('ff', 'factors_monthly')) %>%
+  filter(date >= as.Date('2011-01-01'), date <= as.Date('2021-12-31')) %>%
+  collect
+
+ff5 <-
+  wrds %>%
+  tbl(in_schema('ff', 'fivefactors_monthly')) %>%
+  filter(date >= as.Date('2011-01-01'), date <= as.Date('2021-12-31')) %>%
+  collect
+
+saveRDS(ff3, 'Data/ff3.rds')
+saveRDS(ff5, 'Data/ff5.rds')
+```
+
+```{r disconnect, eval = FALSE, include = FALSE}
+dbDisconnect(wrds)
+```
+
+```{r load-data, include = FALSE}
+comp <- readRDS('Data/comp.rds')
+msf <- readRDS('Data/msf.rds')
+msi <- readRDS('Data/msi.rds')
+msenames <- readRDS('Data/msenames.rds')
+msedelist <- readRDS('Data/msedelist.rds')
+ccm <- readRDS('Data/ccm.rds')
+patents <- readRDS('Data/patents.rds')
+cites_monthly <- readRDS('Data/cites_monthly.rds')
+fix_patents <- readRDS('Data/fix_patents.rds')
+fix_cites <- readRDS('Data/fix_cites.rds')
+missing_owners <- readRDS('Data/missing_owners.rds')
+ff3 <- readRDS('Data/ff3.rds')
+ff5 <- readRDS('Data/ff5.rds')
+```
+
+```{r patent-corrections, include = FALSE}
+# Four parent patterns updated to current Compustat names (e.g. SLB)
+corrections <-
+  readRDS('Data/corrections.rds') %>%
+  mutate(
+    parent_regex = case_when(
+      pattern == '^SCHLUMBERGER' ~ '^SCHLUMBERGER|^SLB ',
+      pattern == '^DISNEY ENTERPRISES' ~ 'DISNEY|^TWDC',
+      pattern == '^EXXONMOBIL' ~ 'EXXON',
+      pattern == '^PALO ALTO RESEARCH CENTER' ~ '^XEROX HOLDINGS',
+      .default = parent_regex
+    ),
+    rule = row_number()
+  )
+
+comp_names <-
+  comp %>%
+  arrange(gvkey, desc(datadate)) %>%
+  distinct(gvkey, .keep_all = TRUE) %>%
+  select(gvkey, conm)
+
+# Compustat company (or companies) each rule points to
+parents <-
+  corrections %>%
+  cross_join(comp_names) %>%
+  filter(str_detect(conm, parent_regex)) %>%
+  select(rule, parent_gvkey = gvkey, parent_conm = conm)
+
+# Each patent gets the first rule its owner name matches
+fix_patents <- fix_patents %>% mutate(rule = NA_integer_)
+
+for (i in seq_len(nrow(corrections))) {
+  fix_patents <-
+    fix_patents %>%
+    mutate(rule = if_else(is.na(rule) & str_detect(owner_name, corrections$pattern[i]), i, rule))
+}
+
+# Fix only patents WRDS left unlinked or linked outside Compustat (no double counting)
+comp_gvkeys <- unique(comp$gvkey)
+
+to_fix <-
+  fix_patents %>%
+  filter(!is.na(rule)) %>%
+  summarize(
+    already_linked = any(wrds_gvkey %in% comp_gvkeys),
+    rule = min(rule),
+    grantdate = min(grantdate),
+    .by = patnum
+  ) %>%
+  filter(!already_linked)
+
+# Two gvkeys for one parent: use the one whose fiscal year covers the grant date
+comp_years <-
+  comp %>%
+  transmute(gvkey, fy_start = datadate %m-% months(12) + days(1), fy_end = datadate, at)
+
+corrected <-
+  to_fix %>%
+  inner_join(parents, by = 'rule', relationship = 'many-to-many') %>%
+  inner_join(
+    comp_years,
+    by = join_by(parent_gvkey == gvkey, between(grantdate, fy_start, fy_end))
+  ) %>%
+  arrange(patnum, desc(at)) %>%
+  distinct(patnum, .keep_all = TRUE) %>%
+  select(patnum, gvkey = parent_gvkey, grantdate, rule)
+
+# For Appendix A
+correction_log <-
+  corrections %>%
+  left_join(
+    parents %>%
+      summarize(parent = str_c(unique(parent_conm), collapse = ' / '), .by = rule),
+    by = 'rule'
+  ) %>%
+  left_join(count(corrected, rule, name = 'patents_added'), by = 'rule') %>%
+  mutate(patents_added = coalesce(patents_added, 0L)) %>%
+  select(pattern, parent, patents_added)
+
+patents_all <-
+  bind_rows(
+    patents %>% mutate(source = 'WRDS link'),
+    corrected %>% select(patnum, gvkey, grantdate) %>% mutate(source = 'our correction')
+  )
+
+stopifnot(!anyDuplicated(patents_all[c('patnum', 'gvkey')]))
+
+# Citations of the corrected patents, flagging self-citations
+owners <- patents_all %>% distinct(patnum, gvkey)
+
+cites_fix_monthly <-
+  fix_cites %>%
+  inner_join(corrected %>% select(cited_patnum = patnum, gvkey), by = 'cited_patnum') %>%
+  left_join(
+    owners %>% transmute(citing_patnum = patnum, gvkey, self_cite = 1L),
+    by = c('citing_patnum', 'gvkey')
+  ) %>%
+  mutate(cite_year = year(citing_date), cite_month = month(citing_date)) %>%
+  summarize(
+    n_cites = n(),
+    n_self_cites = sum(coalesce(self_cite, 0L)),
+    .by = c(gvkey, cite_year, cite_month)
+  )
+
+cites_all <-
+  bind_rows(cites_monthly, cites_fix_monthly) %>%
+  summarize(
+    n_cites = sum(n_cites),
+    n_self_cites = sum(n_self_cites),
+    .by = c(gvkey, cite_year, cite_month)
+  ) %>%
+  mutate(month_start = make_date(cite_year, cite_month, 1))
+```
+
+```{r accounting-variables, include = FALSE}
+comp_vars <-
+  comp %>%
+  arrange(gvkey, datadate) %>%
+  mutate(
+    prev_datadate = lag(datadate),
+    prev_fyear = lag(fyear),
+    across(c(at, act, che, lct, dlc, txp), ~ lag(.x), .names = 'prev_{.col}'),
+    .by = gvkey
+  ) %>%
+  mutate(
+    fy_start = datadate %m-% months(12) + days(1),
+    consecutive = !is.na(prev_fyear) & prev_fyear == fyear - 1,
+    short_year = !is.na(prev_datadate) & prev_datadate >= fy_start,  # fiscal year-end changed
+    # Sloan (1996) accruals, missing dlc and txp count as 0
+    accruals = if_else(
+      consecutive,
+      ((act - prev_act) - (che - prev_che) -
+         ((lct - prev_lct) - (coalesce(dlc, 0) - coalesce(prev_dlc, 0)) -
+            (coalesce(txp, 0) - coalesce(prev_txp, 0))) - dp) / ((at + prev_at) / 2),
+      NA_real_
+    ),
+    rd_missing = as.integer(is.na(xrd)),
+    rd = coalesce(xrd, 0),
+    rd_at = rd / at,
+    roa = ib / at,
+    me_fye = prcc_f * csho,
+    bm = if_else(ceq > 0 & me_fye > 0, ceq / me_fye, NA_real_),
+    sic2 = floor(sich / 100),
+    sic3 = floor(sich / 10),
+    cyear = year(datadate)  # year t
+  )
+```
+
+```{r sample-filters, include = FALSE}
+# Firm-years kept at each step (Table 3)
+attrition <- tibble(step = character(), firm_years = integer(), firms = integer())
+
+log_step <- function(log, step, df) {
+  bind_rows(log, tibble(step = step, firm_years = nrow(df), firms = n_distinct(df$gvkey)))
+}
+
+kept <- comp_vars
+attrition <- log_step(
+  attrition,
+  paste0('Compustat firm-years, fiscal years ', min(comp_vars$fyear), '-', max(comp_vars$fyear)),
+  kept
+)
+
+kept <- kept %>% filter(cyear >= 2011, cyear <= 2019)
+attrition <- log_step(attrition, 'Fiscal year ends in 2011-2019 (year t)', kept)
+
+# One fiscal year per firm and year t
+kept <-
+  kept %>%
+  filter(!short_year) %>%
+  arrange(gvkey, desc(datadate)) %>%
+  distinct(gvkey, cyear, .keep_all = TRUE)
+attrition <- log_step(attrition, 'Not a shortened year (fiscal year-end change)', kept)
+
+kept <- kept %>% filter(curcd == 'USD')
+attrition <- log_step(attrition, 'Reports in US dollars', kept)
+
+kept <-
+  kept %>%
+  filter(is.na(sich) | !((sich >= 6000 & sich <= 6999) | (sich >= 4900 & sich <= 4949)))
+attrition <- log_step(attrition, 'Not a financial firm (SIC 6000-6999) or utility (SIC 4900-4949)', kept)
+
+kept <- kept %>% filter(at > 0)
+attrition <- log_step(attrition, 'Total assets reported and above zero', kept)
+
+# Groups formed at the end of June t+1, returns from July t+1 to June t+2
+crsp_m <- msf %>% mutate(ym = floor_date(date, 'month'), me = abs(prc) * shrout / 1000)
+
+# Firm market value adds up all share classes
+me_permco <- crsp_m %>% summarize(me_firm = sum(me), .by = c(permco, ym))
+
+formation <-
+  crsp_m %>%
+  select(permno, permco, ym, form_date = date, prc, me) %>%
+  left_join(me_permco, by = c('permco', 'ym'))
+
+kept <-
+  kept %>%
+  mutate(
+    form_month = make_date(cyear + 1, 6, 1),
+    form_end = make_date(cyear + 1, 6, 30),
+    start_month = make_date(cyear + 1, 7, 1)
+  ) %>%
+  inner_join(ccm, by = 'gvkey', relationship = 'many-to-many') %>%
+  filter(form_end >= linkdt, form_end <= linkenddt) %>%
+  left_join(formation, by = c('permno', 'form_month' = 'ym')) %>%
+  arrange(gvkey, datadate, desc(me)) %>%  # two valid stocks: keep the larger
+  distinct(gvkey, datadate, .keep_all = TRUE)
+attrition <- log_step(attrition, 'Linked to a CRSP stock at the end of June of year t+1', kept)
+
+kept <-
+  kept %>%
+  inner_join(
+    msenames %>% mutate(nameendt = coalesce(nameendt, as.Date('2099-12-31'))),
+    by = join_by(permno, between(form_date, namedt, nameendt))
+  ) %>%
+  filter(
+    shrcd %in% c(10, 11),  # ordinary US shares
+    exchcd %in% c(1, 2, 3)  # NYSE, AMEX, NASDAQ
+  ) %>%
+  distinct(gvkey, datadate, .keep_all = TRUE)
+attrition <- log_step(attrition, 'Ordinary US share on NYSE/AMEX/NASDAQ at the end of June of year t+1', kept)
+
+kept <- kept %>% filter(abs(prc) >= 1, me_firm > 0)
+attrition <- log_step(attrition, 'Share price at least USD 1 and market value known at formation', kept)
+
+stopifnot(!anyDuplicated(kept[c('gvkey', 'cyear')]))
+```
+
+```{r innovation-measures, include = FALSE}
+# Patents counted by calendar year t (all public by 31 December)
+pat_by_year <-
+  patents_all %>%
+  transmute(gvkey, grant_year = year(grantdate)) %>%
+  count(gvkey, grant_year, name = 'n_pat')
+
+fy_keys <- kept %>% select(gvkey, cyear)
+
+pat_flow <- pat_by_year %>% rename(cyear = grant_year)
+
+# Patent stock: all patents since January 2011
+pat_stock <-
+  fy_keys %>%
+  inner_join(
+    pat_by_year %>% filter(grant_year >= 2011),
+    by = join_by(gvkey, cyear >= grant_year)
+  ) %>%
+  summarize(n_pat_stock = sum(n_pat), .by = c(gvkey, cyear))
+
+cite_flow <-
+  cites_all %>%
+  summarize(
+    cites_all = sum(n_cites),
+    cites_self = sum(n_self_cites),
+    .by = c(gvkey, cite_year)
+  ) %>%
+  rename(cyear = cite_year)
+
+firm_year <-
+  kept %>%
+  left_join(pat_flow, by = c('gvkey', 'cyear')) %>%
+  left_join(pat_stock, by = c('gvkey', 'cyear')) %>%
+  left_join(cite_flow, by = c('gvkey', 'cyear')) %>%
+  mutate(
+    across(c(n_pat, n_pat_stock, cites_all, cites_self), ~ coalesce(.x, 0)),
+    cites_ext = cites_all - cites_self,  # citations by other companies
+    has_patent = n_pat > 0,
+    log_pat = log1p(n_pat),
+    log_pat_stock = log1p(n_pat_stock),
+    pat_per_bn = n_pat / (at / 1000),
+    cites_per_pat = if_else(n_pat_stock > 0, cites_ext / n_pat_stock, NA_real_)
+  ) %>%
+  select(
+    gvkey, permno, permco, conm, cyear, fyear, datadate, start_month, form_month,
+    sich, sic2, sic3, at, me_firm, me_fye, prc, bm, rd, rd_at, rd_missing, accruals, roa,
+    n_pat, n_pat_stock, has_patent, log_pat, log_pat_stock, pat_per_bn,
+    cites_all, cites_self, cites_ext, cites_per_pat
+  )
+
+stopifnot(nrow(firm_year) == nrow(kept))
+stopifnot(!anyDuplicated(firm_year[c('gvkey', 'cyear')]))
+```
+
+```{r monthly-returns, include = FALSE}
+# Monthly returns including delisting returns
+msi_m <- msi %>% transmute(ym = floor_date(date, 'month'), vwretd)
+
+crsp_ret <-
+  msf %>%
+  transmute(permno, ym = floor_date(date, 'month'), ret) %>%
+  full_join(  # adds delisting months missing from msf
+    msedelist %>% transmute(permno, ym = floor_date(dlstdt, 'month'), dlret, dlstcd),
+    by = c('permno', 'ym')
+  ) %>%
+  mutate(
+    # Shumway (1997): missing forced-delisting return = -30%
+    dlret = if_else(is.na(dlret) & coalesce(dlstcd >= 500 & dlstcd < 600, FALSE), -0.30, dlret),
+    ret_adj = case_when(
+      !is.na(ret) & !is.na(dlret) ~ (1 + ret) * (1 + dlret) - 1,
+      is.na(ret) & !is.na(dlret) ~ dlret,
+      .default = ret
+    ),
+    delist_month = !is.na(dlstcd)
+  ) %>%
+  select(permno, ym, ret_adj, delist_month)
+
+stopifnot(!anyDuplicated(crsp_ret[c('permno', 'ym')]))
+```
+
+```{r return-window, include = FALSE}
+# Months without a return (after a delisting) earn the market return
+window_months <-
+  firm_year %>%
+  select(gvkey, datadate, permno, start_month) %>%
+  cross_join(tibble(k = 1:12)) %>%
+  mutate(ym = start_month %m+% months(k - 1)) %>%
+  left_join(msi_m, by = 'ym') %>%
+  left_join(crsp_ret, by = c('permno', 'ym')) %>%
+  mutate(ret_filled = coalesce(ret_adj, vwretd), abn_ret = ret_filled - vwretd)
+
+returns <-
+  window_months %>%
+  summarize(
+    car = sum(abn_ret),
+    bhar = prod(1 + ret_filled) - prod(1 + vwretd),
+    months_traded = sum(!is.na(ret_adj)),
+    delisted = any(delist_month %in% TRUE),
+    .by = c(gvkey, datadate)
+  )
+```
+
+```{r momentum-winsorize, include = FALSE}
+# Momentum: return over months -12 to -2 (July t to May t+1)
+momentum <-
+  firm_year %>%
+  select(gvkey, datadate, permno, start_month) %>%
+  cross_join(tibble(k = 2:12)) %>%
+  mutate(ym = start_month %m-% months(k)) %>%
+  left_join(crsp_ret, by = c('permno', 'ym')) %>%
+  summarize(
+    mom_months = sum(!is.na(ret_adj)),
+    mom = prod(1 + ret_adj, na.rm = TRUE) - 1,
+    .by = c(gvkey, datadate)
+  ) %>%
+  mutate(mom = if_else(mom_months >= 8, mom, NA_real_))  # at least 8 of 11 months
+
+# Cap extreme values at the 1st and 99th percentiles
+winsorize <- function(x, p = 0.01) {
+  lo <- quantile(x, p, na.rm = TRUE)
+  hi <- quantile(x, 1 - p, na.rm = TRUE)
+  pmin(pmax(x, lo), hi)
+}
+```
+
+```{r patent-groups, include = FALSE}
+analysis <-
+  firm_year %>%
+  left_join(returns, by = c('gvkey', 'datadate')) %>%
+  left_join(momentum, by = c('gvkey', 'datadate')) %>%
+  mutate(
+    size = log(me_firm),
+    # Groups within each year: None, then thirds of patents per $1bn assets
+    pat_tercile = ntile(if_else(n_pat > 0, pat_per_bn, NA_real_), 3),
+    # thirds of citations per patent
+    cite_tercile = ntile(if_else(cites_ext > 0, cites_per_pat, NA_real_), 3),
+    across(c(bm, rd_at, accruals, roa, mom, pat_per_bn, cites_per_pat), ~ winsorize(.x), .names = '{.col}_w'),
+    .by = cyear
+  ) %>%
+  mutate(
+    pat_group = factor(
+      case_when(n_pat == 0 ~ 'None', pat_tercile == 1 ~ 'Low', pat_tercile == 2 ~ 'Mid', pat_tercile == 3 ~ 'High'),
+      levels = c('None', 'Low', 'Mid', 'High')
+    ),
+    # from 2013: earlier patents are too new to be cited
+    cite_group = factor(
+      case_when(
+        cyear < 2013 ~ NA_character_,
+        n_pat_stock == 0 ~ 'No patents',
+        cites_ext == 0 ~ 'Not cited',
+        cite_tercile == 1 ~ 'Low',
+        cite_tercile == 2 ~ 'Mid',
+        cite_tercile == 3 ~ 'High'
+      ),
+      levels = c('No patents', 'Not cited', 'Low', 'Mid', 'High')
+    ),
+    period = if_else(cyear <= 2014, '2011-2014', '2015-2019')
+  )
+
+stopifnot(nrow(analysis) == nrow(firm_year))
+```
+
+```{r group-tests, include = FALSE}
+group_profile <-
+  analysis %>%
+  summarize(
+    firm_years = n(),
+    median_patents = median(n_pat),
+    median_patents_per_bn = median(pat_per_bn),
+    median_market_value = median(me_firm),
+    median_bm = median(bm, na.rm = TRUE),
+    median_rd_at = median(rd_at),
+    median_roa = median(roa, na.rm = TRUE),
+    .by = pat_group
+  ) %>%
+  arrange(pat_group)
+
+group_returns <-
+  analysis %>%
+  summarize(
+    firm_years = n(),
+    mean_car = mean(car),
+    median_car = median(car),
+    vw_car = weighted.mean(car, me_firm),
+    mean_bhar = mean(bhar),
+    .by = pat_group
+  ) %>%
+  arrange(pat_group)
+
+# No constant: each coefficient is a group mean
+reg_ps9 <- lm(car ~ pat_group - 1, data = analysis)
+
+# Standard errors clustered by firm (sandwich comes with fixest)
+vcov_firm <- sandwich::vcovCL(reg_ps9, cluster = ~gvkey)
+se_means <- sqrt(diag(vcov_firm))
+test_ps9 <- linearHypothesis(reg_ps9, 'pat_groupHigh = pat_groupNone', vcov. = vcov_firm)
+
+# Yearly gap with each year as one observation (Fama-MacBeth idea)
+yearly_gap <-
+  analysis %>%
+  filter(pat_group %in% c('None', 'High')) %>%
+  summarize(ew = mean(car), vw = weighted.mean(car, me_firm), .by = c(cyear, pat_group)) %>%
+  pivot_wider(names_from = pat_group, values_from = c(ew, vw)) %>%
+  mutate(gap_ew = ew_High - ew_None, gap_vw = vw_High - vw_None) %>%
+  arrange(cyear)
+
+gap_test_ew <- t.test(yearly_gap$gap_ew)
+gap_test_vw <- t.test(yearly_gap$gap_vw)
+```
+
+```{r control-regressions, include = FALSE}
+# None is the comparison group, with year and industry effects and clustering by firm
+controls <- 'size + bm_w + rd_at_w + rd_missing + accruals_w + roa_w + mom_w'
+
+m1 <- feols(car ~ pat_group | cyear, data = analysis, cluster = ~gvkey)
+m2 <- feols(as.formula(paste('car ~ pat_group +', controls, '| cyear')), data = analysis, cluster = ~gvkey)
+m3 <- feols(as.formula(paste('car ~ pat_group +', controls, '| cyear + sic2')), data = analysis, cluster = ~gvkey)
+m4 <- feols(as.formula(paste('car ~ log_pat +', controls, '| cyear + sic2')), data = analysis, cluster = ~gvkey)
+# m5: m3 with compounded returns
+m5 <- feols(as.formula(paste('bhar ~ pat_group +', controls, '| cyear + sic2')), data = analysis, cluster = ~gvkey)
+
+# m1 on the firm-years of m3, so that the two gaps use the same rows
+m1_same <- feols(car ~ pat_group | cyear, data = analysis[obs(m3), ], cluster = ~gvkey)
+
+# m4 among firm-years with at least one patent
+m4_pos <- feols(as.formula(paste('car ~ log_pat +', controls, '| cyear + sic2')),
+                data = filter(analysis, n_pat > 0), cluster = ~gvkey)
+
+# m3 with Low as the comparison group: the High coefficient is then High minus Low
+m3_vs_low <- feols(as.formula(paste('car ~ pat_group +', controls, '| cyear + sic2')),
+                   data = mutate(analysis, pat_group = fct_relevel(pat_group, 'Low')), cluster = ~gvkey)
+```
+
+```{r citation-tests, include = FALSE}
+# c1: citation groups, c2: citations per patent given log patents
+cite_data <- analysis %>% filter(cyear >= 2013)
+
+cite_returns <-
+  cite_data %>%
+  summarize(
+    firm_years = n(),
+    mean_car = mean(car),
+    median_car = median(car),
+    vw_car = weighted.mean(car, me_firm),
+    .by = cite_group
+  ) %>%
+  arrange(cite_group)
+
+c1 <- feols(as.formula(paste('car ~ cite_group +', controls, '| cyear + sic2')), data = cite_data, cluster = ~gvkey)
+# c1 with Low citations as the comparison group: High coefficient = High minus Low citations
+c1_vs_low <- feols(as.formula(paste('car ~ cite_group +', controls, '| cyear + sic2')),
+                   data = mutate(cite_data, cite_group = fct_relevel(cite_group, 'Low')), cluster = ~gvkey)
+# the stock of patents is the denominator of citations per patent, so it is a control too
+c2 <- feols(as.formula(paste('car ~ log_pat + log_pat_stock + cites_per_pat_w +', controls, '| cyear + sic2')),
+            data = cite_data, cluster = ~gvkey)
+```
+
+```{r risk-factors, include = FALSE}
+# Some WRDS factor files are in percent: convert to decimals
+to_decimal <- function(df) {
+  factor_cols <- intersect(names(df), c('mktrf', 'smb', 'hml', 'rmw', 'cma', 'umd', 'rf'))
+  if (max(abs(df$mktrf), na.rm = TRUE) > 1) {
+    df <- df %>% mutate(across(all_of(factor_cols), ~ .x / 100))
+  }
+  df %>% mutate(ym = floor_date(date, 'month'))
+}
+
+ff3 <- to_decimal(ff3)
+ff5 <- to_decimal(ff5)
+
+# Monthly High-minus-None returns, alpha = return the factors do not explain
+port_months <-
+  window_months %>%
+  inner_join(
+    analysis %>% select(gvkey, datadate, pat_group, me_firm),
+    by = c('gvkey', 'datadate')
+  ) %>%
+  summarize(
+    n_firms = n(),
+    ew = mean(ret_filled),
+    vw = weighted.mean(ret_filled, me_firm),
+    .by = c(ym, pat_group)
+  )
+
+spread_months <-
+  port_months %>%
+  filter(pat_group %in% c('None', 'High')) %>%
+  pivot_wider(names_from = pat_group, values_from = c(n_firms, ew, vw)) %>%
+  filter(n_firms_None >= 30, n_firms_High >= 30) %>%  # drop thin months
+  mutate(spread_ew = ew_High - ew_None, spread_vw = vw_High - vw_None) %>%
+  arrange(ym)
+
+# Each model uses the factors of its own file, returns in percent so alphas read as % a month
+in_percent <- function(df) df %>% mutate(across(-ym, ~ 100 * .x))
+
+ff3_data <-
+  spread_months %>%
+  select(ym, spread_ew, spread_vw) %>%
+  inner_join(ff3 %>% select(ym, mktrf, smb, hml, umd), by = 'ym') %>%
+  in_percent()
+
+ff5_data <-
+  spread_months %>%
+  select(ym, spread_ew, spread_vw) %>%
+  inner_join(ff5 %>% select(ym, mktrf, smb, hml, rmw, cma), by = 'ym') %>%
+  inner_join(ff3 %>% select(ym, umd), by = 'ym') %>%
+  in_percent()
+
+stopifnot(nrow(ff3_data) == nrow(spread_months), nrow(ff5_data) == nrow(spread_months))
+
+alpha_models <- function(y) {
+  list(
+    CAPM = lm(as.formula(paste(y, '~ mktrf')), data = ff3_data),
+    FF3 = lm(as.formula(paste(y, '~ mktrf + smb + hml')), data = ff3_data),
+    Carhart = lm(as.formula(paste(y, '~ mktrf + smb + hml + umd')), data = ff3_data),
+    FF5 = lm(as.formula(paste(y, '~ mktrf + smb + hml + rmw + cma')), data = ff5_data),
+    `FF5 + UMD` = lm(as.formula(paste(y, '~ mktrf + smb + hml + rmw + cma + umd')), data = ff5_data)
+  )
+}
+
+alphas_ew <- alpha_models('spread_ew')
+alphas_vw <- alpha_models('spread_vw')
+```
+
+```{r future-roa, include = FALSE}
+roa_future <-
+  comp %>%
+  arrange(gvkey, datadate) %>%
+  mutate(
+    roa_next = if_else(lead(fyear) == fyear + 1 & lead(at) > 0, lead(ib) / lead(at), NA_real_),
+    roa_next2 = if_else(lead(fyear, 2) == fyear + 2 & lead(at, 2) > 0, lead(ib, 2) / lead(at, 2), NA_real_),
+    .by = gvkey
+  ) %>%
+  select(gvkey, datadate, roa_next, roa_next2)
+
+profit_data <-
+  analysis %>%
+  left_join(roa_future, by = c('gvkey', 'datadate')) %>%
+  mutate(
+    roa_next_w = winsorize(roa_next),
+    roa_next2_w = winsorize(roa_next2),
+    size_fye = if_else(me_fye > 0, log(me_fye), NA_real_),  # size at the end of fiscal year t
+    .by = cyear
+  )
+
+stopifnot(nrow(profit_data) == nrow(analysis))
+
+# One effect per industry and year (cyear^sic2), single-firm cells dropped
+roa_controls <- 'roa_w + size_fye + bm_w + rd_at_w + rd_missing'
+roa_reg <- function(y, x) {
+  feols(as.formula(paste(y, '~', x, '+', roa_controls, '| cyear^sic2')),
+        data = profit_data, cluster = ~gvkey, fixef.rm = 'singleton')
+}
+p1 <- roa_reg('roa_next_w', 'pat_group')
+p2 <- roa_reg('roa_next_w', 'log_pat')
+p3 <- roa_reg('roa_next2_w', 'pat_group')
+p4 <- roa_reg('roa_next2_w', 'log_pat')
+
+# Share of High firm-years with a None firm in the same industry-year (rows used in column 1)
+cell_check <- profit_data[obs(p1), ] %>% mutate(has_none = any(pat_group == 'None'), .by = c(cyear, sic2))
+share_high_comparable <- mean(cell_check$has_none[cell_check$pat_group == 'High'])
+n_cells <- n_distinct(cell_check$cyear, cell_check$sic2)
+```
+
+```{r robustness, include = FALSE}
+# Each row re-runs model m3 with one change
+gap_after_controls <- function(data, y = 'car', fe = 'cyear + sic2', fixef_rm = 'perfect') {
+  m <- feols(as.formula(paste(y, '~ pat_group +', controls, '|', fe)),
+             data = data, cluster = ~gvkey, fixef.rm = fixef_rm)
+  ct <- coeftable(m)
+  tibble(
+    high_minus_none = ct['pat_groupHigh', 'Estimate'],
+    std_error = ct['pat_groupHigh', 'Std. Error'],
+    p_value = ct['pat_groupHigh', 'Pr(>|t|)'],
+    firm_years = nobs(m)
+  )
+}
+
+# Groups from the WRDS link alone, without our owner rules (same steps as the main groups)
+wrds_only <-
+  analysis %>%
+  left_join(patents %>% mutate(cyear = year(grantdate)) %>% count(gvkey, cyear, name = 'n_pat_wrds'),
+            by = c('gvkey', 'cyear')) %>%
+  mutate(n_pat = coalesce(n_pat_wrds, 0L), pat_per_bn = n_pat / (at / 1000)) %>%
+  mutate(pat_tercile = ntile(if_else(n_pat > 0, pat_per_bn, NA_real_), 3), .by = cyear) %>%
+  mutate(
+    pat_group = factor(
+      case_when(n_pat == 0 ~ 'None', pat_tercile == 1 ~ 'Low', pat_tercile == 2 ~ 'Mid', pat_tercile == 3 ~ 'High'),
+      levels = c('None', 'Low', 'Mid', 'High')
+    )
+  )
+stopifnot(nrow(wrds_only) == nrow(analysis))
+n_group_changed <- sum(as.character(wrds_only$pat_group) != as.character(analysis$pat_group))
+
+# Column 3 run separately in each year (industries as dummies), each year then counts once
+yearly_regs <-
+  analysis %>%
+  group_by(cyear) %>%
+  nest() %>%
+  ungroup() %>%
+  mutate(
+    reg = map(data, ~ lm(as.formula(paste('car ~ pat_group +', controls, '+ factor(sic2)')), data = .x)),
+    high_minus_none = map_dbl(reg, ~ coef(.x)['pat_groupHigh']),
+    firm_years = map_dbl(reg, nobs)
+  )
+yearly_test <- t.test(yearly_regs$high_minus_none)
+
+robust <-
+  bind_rows(
+    gap_after_controls(analysis) %>%
+      mutate(key = 'main', test = 'Main result (main regression, column 3)'),
+    gap_after_controls(filter(analysis, cyear <= 2017)) %>%
+      mutate(key = 'no_covid', test = 'Without 2018-2019 (windows from July 2019 to June 2021)'),
+    gap_after_controls(filter(analysis, period == '2011-2014')) %>%
+      mutate(key = 'early', test = '2011-2014 only'),
+    gap_after_controls(filter(analysis, period == '2015-2019')) %>%
+      mutate(key = 'late', test = '2015-2019 only'),
+    gap_after_controls(analysis, y = 'bhar') %>%
+      mutate(key = 'bhar', test = 'Compounded returns (BHAR) instead of summed'),
+    gap_after_controls(analysis %>% mutate(car_w = winsorize(car), .by = cyear), y = 'car_w') %>%
+      mutate(key = 'capped', test = 'Returns capped at 1% / 99%'),
+    gap_after_controls(
+      analysis %>%
+        mutate(size_rank = percent_rank(me_firm), .by = cyear) %>%
+        filter(abs(prc) >= 5, size_rank > 0.2)
+    ) %>%
+      mutate(key = 'no_small', test = 'Price at least $5, smallest 20% of firms dropped'),
+    gap_after_controls(analysis, fe = 'cyear^sic2', fixef_rm = 'singleton') %>%
+      mutate(key = 'ind_year', test = 'Industry-by-year effects (each industry in each year)'),
+    tibble(
+      high_minus_none = mean(yearly_regs$high_minus_none),
+      std_error = sd(yearly_regs$high_minus_none) / sqrt(nrow(yearly_regs)),
+      p_value = yearly_test$p.value,
+      firm_years = sum(yearly_regs$firm_years),
+      key = 'yearly',
+      test = 'One regression per year, each year one observation'
+    ),
+    gap_after_controls(analysis, fe = 'cyear + sic3') %>%
+      mutate(key = 'sic3', test = 'Finer industries (3-digit SIC)'),
+    gap_after_controls(wrds_only) %>%
+      mutate(key = 'wrds_only', test = 'Groups from the WRDS link only (no owner rules)')
+  ) %>%
+  select(key, test, everything())
+
+# Look up a row of the table by its key
+rbk <- function(k) robust$high_minus_none[robust$key == k]
+rbk_p <- function(k) robust$p_value[robust$key == k]
+rb_txt <- function(k) paste0(pts(rbk(k)), ' points (', p_txt(rbk_p(k)), ')')
+```
+
+```{r bootstrap, include = FALSE}
+# Bootstrap: draw whole firms because a firm's years are related
+set.seed(10)
+firms <- unique(analysis$gvkey)
+gap_data <- analysis %>% select(gvkey, pat_group, car)
+
+boot_gap <-
+  map_dbl(1:500, function(b) {
+    draw <-
+      tibble(gvkey = sample(firms, replace = TRUE)) %>%
+      inner_join(gap_data, by = 'gvkey', relationship = 'many-to-many')
+    mean(draw$car[draw$pat_group == 'High']) - mean(draw$car[draw$pat_group == 'None'])
+  })
+
+raw_gap <- mean(gap_data$car[gap_data$pat_group == 'High']) - mean(gap_data$car[gap_data$pat_group == 'None'])
+boot_ci <- quantile(boot_gap, c(0.025, 0.975))
+
+# The same gap computed with base R must match
+group_means <- tapply(analysis$car, analysis$pat_group, mean)
+stopifnot(isTRUE(all.equal(raw_gap, unname(group_means['High'] - group_means['None']))))
+
+# Plain OLS interval treats every firm-year as independent
+v <- vcov(reg_ps9)
+ols_se_gap <- sqrt(v['pat_groupHigh', 'pat_groupHigh'] + v['pat_groupNone', 'pat_groupNone'] -
+                     2 * v['pat_groupHigh', 'pat_groupNone'])
+ols_ci <- raw_gap + c(-1.96, 1.96) * ols_se_gap
+```
+
+```{r prediction-test, include = FALSE}
+# Train on 2011-2016, test on 2017-2019 (split by time, not at random)
+ml_data <-
+  analysis %>%
+  mutate(beat = as.integer(car > 0)) %>%
+  select(cyear, beat, size, bm_w, rd_at_w, rd_missing, accruals_w, roa_w, mom_w, log_pat, pat_per_bn_w) %>%
+  drop_na()
+
+ml_train <- ml_data %>% filter(cyear <= 2016)
+
+ml_test <- ml_data %>% filter(cyear >= 2017)
+
+f_base <- beat ~ size + bm_w + rd_at_w + rd_missing + accruals_w + roa_w + mom_w
+f_patents <- update(f_base, . ~ . + log_pat + pat_per_bn_w)
+
+logit_base <- glm(f_base, data = ml_train, family = binomial())
+logit_patents <- glm(f_patents, data = ml_train, family = binomial())
+
+ml_test <-
+  ml_test %>%
+  mutate(
+    p_base = predict(logit_base, newdata = ml_test, type = 'response'),
+    p_patents = predict(logit_patents, newdata = ml_test, type = 'response')
+  )
+
+# Fix the ROC direction in advance
+auc_of <- function(y, p) {
+  as.numeric(auc(roc(y, p, levels = c(0, 1), direction = '<', quiet = TRUE)))
+}
+
+roc_base <- roc(ml_test$beat, ml_test$p_base, levels = c(0, 1), direction = '<', quiet = TRUE)
+roc_patents <- roc(ml_test$beat, ml_test$p_patents, levels = c(0, 1), direction = '<', quiet = TRUE)
+auc_compare <- roc.test(roc_base, roc_patents)  # DeLong test
+
+ml_table <-
+  tribble(
+    ~model, ~train_auc, ~test_auc,
+    'Controls only', auc_of(ml_train$beat, fitted(logit_base)), as.numeric(auc(roc_base)),
+    'Controls plus patents', auc_of(ml_train$beat, fitted(logit_patents)), as.numeric(auc(roc_patents))
+  )
+
+```
+
+```{r lm-vs-fixest, include = FALSE}
+# Same rows as m3, with year and industry dummies in lm
+used <- obs(m3)
+lm_m3 <- lm(as.formula(paste('car ~ pat_group +', controls, '+ factor(cyear) + factor(sic2)')),
+            data = analysis[used, ])
+
+# fixest is iterative: allow a tiny rounding gap
+same_coefficients <- all.equal(unname(coef(lm_m3)[names(coef(m3))]), unname(coef(m3)), tolerance = 1e-6)
+max_coef_diff <- max(abs(coef(lm_m3)[names(coef(m3))] - coef(m3)))
+stopifnot(isTRUE(same_coefficients))
+
+se_compare <-
+  tibble(
+    term = names(coef(m3)),
+    coefficient = coef(m3),
+    se_plain_lm = summary(lm_m3)$coefficients[names(coef(m3)), 'Std. Error'],
+    se_clustered_by_firm = se(m3)
+  )
+```
+
+```{r key-numbers, include = FALSE}
+# Numbers quoted in the text
+fx <- function(model, term) coeftable(model)[term, 'Estimate']
+fx_p <- function(model, term) coeftable(model)[term, 'Pr(>|t|)']
+lm_alpha <- function(model) coef(summary(model))['(Intercept)', 'Estimate']
+lm_alpha_p <- function(model) coef(summary(model))['(Intercept)', 'Pr(>|t|)']
+in_group <- function(df, g, col) df[[col]][as.character(df[[1]]) == g]
+
+# Official 2019 counts typed from IFI Claims
+ifi_2019 <- tribble(~company, ~official, 'Microsoft', 3081, 'IBM', 9262)
+ifi_msft <- ifi_2019$official[ifi_2019$company == 'Microsoft']
+ifi_ibm <- ifi_2019$official[ifi_2019$company == 'IBM']
+
+# Sample and data
+n_fy <- nrow(analysis)
+n_firms <- n_distinct(analysis$gvkey)
+n_start <- attrition$firm_years[1]
+drop_assets <- attrition$firm_years[5] - attrition$firm_years[6]
+drop_link <- attrition$firm_years[6] - attrition$firm_years[7]
+share_none <- mean(analysis$pat_group == 'None')
+share_patent_first <- mean(analysis$has_patent[analysis$cyear == 2011])
+share_patent_last <- mean(analysis$has_patent[analysis$cyear == 2019])
+n_rules <- nrow(correction_log)
+n_moved <- sum(correction_log$patents_added)
+hpe_moved <- sum(correction_log$patents_added[correction_log$pattern == '^HEWLETT PACKARD ENTERPRISE'])
+
+fix_table <-
+  comp_names %>%
+  filter(str_detect(conm, '^MICROSOFT CORP|^ALPHABET INC|^GENERAL MOTORS CO$|^HP INC|^AT&T INC|^VERIZON COMMUNICATIONS|^3M CO|^INTL BUSINESS MACHINES')) %>%
+  left_join(
+    patents %>% filter(year(grantdate) == 2019) %>% count(gvkey, name = 'before'),
+    by = 'gvkey'
+  ) %>%
+  left_join(
+    patents_all %>% filter(year(grantdate) == 2019) %>% count(gvkey, name = 'after'),
+    by = 'gvkey'
+  ) %>%
+  mutate(across(c(before, after), ~ coalesce(.x, 0L))) %>%
+  arrange(desc(after))
+
+msft_before <- fix_table$before[str_detect(fix_table$conm, '^MICROSOFT')]
+msft_after <- fix_table$after[str_detect(fix_table$conm, '^MICROSOFT')]
+ibm_after <- fix_table$after[str_detect(fix_table$conm, '^INTL BUSINESS')]
+
+pairs_total <- nrow(patents_all)
+pairs_not_comp <- sum(!patents_all$gvkey %in% comp_gvkeys)
+pairs_final <- sum(firm_year$n_pat)
+n_sic_missing <- sum(is.na(analysis$sich))
+
+top_2019 <- analysis %>% filter(cyear == 2019) %>% slice_max(n_pat, n = 1)
+
+# Main results
+mean_none <- in_group(group_returns, 'None', 'mean_car')
+mean_high <- in_group(group_returns, 'High', 'mean_car')
+med_none <- in_group(group_returns, 'None', 'median_car')
+med_high <- in_group(group_returns, 'High', 'median_car')
+vw_none <- in_group(group_returns, 'None', 'vw_car')
+vw_high <- in_group(group_returns, 'High', 'vw_car')
+vw_mid <- in_group(group_returns, 'Mid', 'vw_car')
+ps9_F <- test_ps9$F[2]
+ps9_p <- test_ps9$`Pr(>F)`[2]
+n_years <- nrow(yearly_gap)
+pos_ew <- sum(yearly_gap$gap_ew > 0)
+pos_vw <- sum(yearly_gap$gap_vw > 0)
+top_years <- yearly_gap %>% slice_max(gap_ew, n = 2)
+
+m1_high <- fx(m1, 'pat_groupHigh')
+m2_high <- fx(m2, 'pat_groupHigh')
+m3_high <- fx(m3, 'pat_groupHigh')
+m3_p <- fx_p(m3, 'pat_groupHigh')
+m3_rd <- fx(m3, 'rd_at_w')
+m3_roa <- fx(m3, 'roa_w')
+m3_rdmiss <- fx(m3, 'rd_missing')
+m4_logpat <- fx(m4, 'log_pat')
+m4_p <- fx_p(m4, 'log_pat')
+
+# Citations
+c1_p <- coeftable(c1)[, 'Pr(>|t|)']
+c1_min_p <- min(c1_p[str_detect(names(c1_p), '^cite_group')])
+c2_cpp <- fx(c2, 'cites_per_pat_w')
+c2_cpp_p <- fx_p(c2, 'cites_per_pat_w')
+
+# Risk adjustment
+n_months <- nrow(spread_months)
+first_month <- paste(month.name[month(min(spread_months$ym))], year(min(spread_months$ym)))
+last_month <- paste(month.name[month(max(spread_months$ym))], year(max(spread_months$ym)))
+# The factor models use percent returns, back to decimals for pct()
+alpha_ew <- map_dbl(alphas_ew, lm_alpha) / 100
+alpha_ew_p <- map_dbl(alphas_ew, lm_alpha_p)
+alpha_vw <- map_dbl(alphas_vw, lm_alpha) / 100
+alpha_vw_p <- map_dbl(alphas_vw, lm_alpha_p)
+smb_ew <- coef(alphas_ew$FF3)['smb']
+hml_ew <- coef(alphas_ew$FF3)['hml']
+rmw_ew <- coef(alphas_ew$FF5)['rmw']
+umd_ew <- coef(alphas_ew$Carhart)['umd']
+
+# Windows with all 12 returns, incomplete ones with a delisting
+n_full_windows <- sum(analysis$months_traded == 12)
+n_delisted <- sum(analysis$delisted)
+n_incomplete <- sum(analysis$months_traded < 12)
+n_incomplete_delisted <- sum(analysis$months_traded < 12 & analysis$delisted)
+
+# Future profits
+p1_high <- fx(p1, 'pat_groupHigh')
+p1_high_p <- fx_p(p1, 'pat_groupHigh')
+p2_logpat <- fx(p2, 'log_pat')
+p2_p <- fx_p(p2, 'log_pat')
+p3_high <- fx(p3, 'pat_groupHigh')
+p3_high_p <- fx_p(p3, 'pat_groupHigh')
+p4_logpat <- fx(p4, 'log_pat')
+p4_p <- fx_p(p4, 'log_pat')
+predict_txt <- function(estimate, p) {
+  if (p >= 0.05) 'does not significantly predict' else if (estimate > 0) 'predicts higher' else 'predicts lower'
+}
+p2_txt <- predict_txt(p2_logpat, p2_p)
+p4_txt <- predict_txt(p4_logpat, p4_p)
+roa2_last_year <- max(profit_data$cyear[!is.na(profit_data$roa_next2_w)])
+
+# Robustness and bootstrap
+robust_alt <- filter(robust, key != 'main')  # the other versions, without the main result itself
+n_pos <- sum(robust_alt$high_minus_none > 0)
+n_sig <- sum(robust_alt$p_value < 0.05)
+rb_no_covid <- rbk('no_covid')
+rb_no_covid_p <- rbk_p('no_covid')
+yearly_sig <- rbk_p('yearly') < 0.05
+boot_share_pos <- mean(boot_gap > 0)
+
+# Descriptive statistics
+patent_counts <- sort(analysis$n_pat, decreasing = TRUE)
+top1_share <- sum(patent_counts[1:ceiling(0.01 * length(patent_counts))]) / sum(patent_counts)
+med_pat_patenting <- median(analysis$n_pat[analysis$n_pat > 0])
+p99_pat_patenting <- quantile(analysis$n_pat[analysis$n_pat > 0], 0.99)
+me_none <- in_group(group_profile, 'None', 'median_market_value')
+me_low <- in_group(group_profile, 'Low', 'median_market_value')
+me_high <- in_group(group_profile, 'High', 'median_market_value')
+bm_none <- in_group(group_profile, 'None', 'median_bm')
+bm_high <- in_group(group_profile, 'High', 'median_bm')
+rdat_high <- in_group(group_profile, 'High', 'median_rd_at')
+roa_none <- in_group(group_profile, 'None', 'median_roa')
+roa_high <- in_group(group_profile, 'High', 'median_roa')
+pat_high <- in_group(group_profile, 'High', 'median_patents')
+car_q25 <- quantile(analysis$car, 0.25)
+car_q75 <- quantile(analysis$car, 0.75)
+
+# More main results
+mean_low <- in_group(group_returns, 'Low', 'mean_car')
+mean_mid <- in_group(group_returns, 'Mid', 'mean_car')
+bhar_none <- in_group(group_returns, 'None', 'mean_bhar')
+bhar_high <- in_group(group_returns, 'High', 'mean_bhar')
+m1_p <- fx_p(m1, 'pat_groupHigh')
+m2_p <- fx_p(m2, 'pat_groupHigh')
+m3_se <- coeftable(m3)['pat_groupHigh', 'Std. Error']
+m3_low <- fx(m3, 'pat_groupLow')
+m3_mid <- fx(m3, 'pat_groupMid')
+m5_high <- fx(m5, 'pat_groupHigh')
+m5_p <- fx_p(m5, 'pat_groupHigh')
+# H1 in the raw data and after controls, in words
+h1_raw_txt <- if (gap_test_ew$p.value < 0.05) {
+  paste0('H1 holds in the raw data, also when each year counts as one observation (', p_txt(gap_test_ew$p.value), ').')
+} else {
+  paste0('H1 holds in the raw data with standard errors clustered by firm but not when each year counts as one observation (', p_txt(gap_test_ew$p.value), ').')
+}
+h1_fails <- c(if (!yearly_sig) 'when each year counts as one observation', if (m5_p >= 0.05) 'with compounded returns')
+h1_after_txt <- if (length(h1_fails) > 0) paste0(', but not ', paste(h1_fails, collapse = ' or ')) else ', also when each year counts as one observation and with compounded returns'
+later_only <- rbk_p('early') >= 0.05 & rbk_p('late') < 0.05
+c2_logpat <- fx(c2, 'log_pat')
+c2_logpat_p <- fx_p(c2, 'log_pat')
+cite_high <- in_group(cite_returns, 'High', 'mean_car')
+cite_low <- in_group(cite_returns, 'Low', 'mean_car')
+cite_none <- in_group(cite_returns, 'No patents', 'mean_car')
+cite_high_vw <- in_group(cite_returns, 'High', 'vw_car')
+cite_low_vw <- in_group(cite_returns, 'Low', 'vw_car')
+p1_low <- fx(p1, 'pat_groupLow')
+p1_low_p <- fx_p(p1, 'pat_groupLow')
+p1_mid <- fx(p1, 'pat_groupMid')
+p1_mid_p <- fx_p(p1, 'pat_groupMid')
+p1_groups <- c(Low = p1_low, Mid = p1_mid, High = p1_high)
+p1_sig <- c(Low = p1_low_p, Mid = p1_mid_p, High = p1_high_p) < 0.05
+p1_sig_txt <- if (all(p1_sig)) {
+  'The gap is statistically significant for all three groups. '
+} else if (any(p1_sig)) {
+  paste0('The gap is statistically significant for the ', paste(names(p1_sig)[p1_sig], collapse = ' and '), ' groups. ')
+} else {
+  'None of these gaps is statistically significant. '
+}
+roa_groups_txt <- if (all(p1_groups < 0)) {
+  paste0('All three patent groups have lower ROA one year ahead than similar firms without patents. ', p1_sig_txt,
+         if (p1_sig['Low']) 'The Low group holds mostly large firms with little R&D, so the lower profits are not limited to the small R&D-heavy firms of the High group.' else '')
+} else {
+  ''
+}
+mean_spread_ew <- mean(spread_months$spread_ew)
+mean_spread_vw <- mean(spread_months$spread_vw)
+firms_none <- mean(spread_months$n_firms_None)
+firms_high <- mean(spread_months$n_firms_High)
+rb <- robust$high_minus_none
+rb_p <- robust$p_value
+
+# Prediction test
+auc_base <- ml_table$test_auc[1]
+auc_patents <- ml_table$test_auc[2]
+auc_base_train <- ml_table$train_auc[1]
+auc_patents_train <- ml_table$train_auc[2]
+auc_p <- auc_compare$p.value
+beat_rate_test <- mean(ml_test$beat)
+n_ml_train <- nrow(ml_train)
+n_ml_test <- nrow(ml_test)
+ml_helps <- auc_p < 0.05 & auc_patents > auc_base
+ml_sentence <- if (auc_patents > auc_base) {
+  paste0('Adding patent data to a model that predicts which stocks earn a positive market-adjusted return ',
+         'improves its ranking of stocks in later years only slightly. Its AUC rises from ',
+         num(auc_base, 3), ' to ', num(auc_patents, 3),
+         ' on a scale where 0.5 equals a coin flip and 1 is a perfect ranking.')
+} else {
+  paste0('Adding patent data to a model that predicts which stocks earn a positive market-adjusted return ',
+         'does not improve its ranking of stocks in later years.')
+}
+
+# Spread before 2020 and from 2020
+spread_pre2020 <- mean(spread_months$spread_ew[spread_months$ym < as.Date('2020-01-01')])
+spread_from2020 <- mean(spread_months$spread_ew[spread_months$ym >= as.Date('2020-01-01')])
+months_from2020 <- sum(spread_months$ym >= as.Date('2020-01-01'))
+share_months_from2020 <- months_from2020 / nrow(spread_months)
+share_gain_from2020 <- sum(spread_months$spread_ew[spread_months$ym >= as.Date('2020-01-01')]) /
+  sum(spread_months$spread_ew)
+
+# Gap with year effects only on the rows of m3, and how much the controls lower it
+m1_same_high <- fx(m1_same, 'pat_groupHigh')
+share_gap_explained <- 1 - m3_high / m1_same_high
+n_dropped_m3 <- n_fy - nobs(m3)
+
+hl_m3 <- list(est = fx(m3_vs_low, 'pat_groupHigh'), p = fx_p(m3_vs_low, 'pat_groupHigh'))
+hl_c1 <- list(est = fx(c1_vs_low, 'cite_groupHigh'), p = fx_p(c1_vs_low, 'cite_groupHigh'))
+m4_pos_logpat <- fx(m4_pos, 'log_pat')
+m4_pos_p <- fx_p(m4_pos, 'log_pat')
+
+yearly_pos <- sum(yearly_regs$high_minus_none > 0)
+share_group_changed <- n_group_changed / n_fy
+
+# Share of High firm-years whose firm was also High in the previous year
+stay_high <-
+  analysis %>%
+  arrange(gvkey, cyear) %>%
+  mutate(prev_group = lag(pat_group), prev_year = lag(cyear), .by = gvkey) %>%
+  filter(pat_group == 'High', prev_year == cyear - 1) %>%
+  summarize(share = mean(prev_group == 'High')) %>%
+  pull(share)
+m3_rd_p <- fx_p(m3, 'rd_at_w')
+m3_acc <- fx(m3, 'accruals_w')
+m3_mom <- fx(m3, 'mom_w')
+gap_2018 <- yearly_gap$gap_ew[yearly_gap$cyear == 2018]
+gap_2019 <- yearly_gap$gap_ew[yearly_gap$cyear == 2019]
+n_vw_sig <- sum(alpha_vw_p < 0.05)
+n_ew_sig <- sum(alpha_ew_p < 0.05)
+
+# Citation groups significant at 5%
+c1_sig <- names(c1_p)[str_detect(names(c1_p), '^cite_group') & c1_p < 0.05]
+c1_sig_txt <- str_to_lower(str_remove(c1_sig, '^cite_group'))
+c1_sentence <- if (length(c1_sig) == 0) {
+  'After controls no citation group differs significantly from firms without patents (Table \\@ref(tab:cite-reg-table), column 1).'
+} else {
+  paste0('After controls only the ', paste(c1_sig_txt, collapse = ' and '),
+         '-citation group differs significantly from firms without patents (Table \\@ref(tab:cite-reg-table), column 1).')
+}
+
+# '' if p < 0.05, else a short note
+sig_note <- function(p) {
+  if (p < 0.05) '' else if (p < 0.1) ' (significant only at the 10% level)' else ' (not statistically significant)'
+}
+
+# Data checks: firms unlikely to patent and Apple's 10-K (USD m, typed from the filing)
+no_patent_firms <-
+  analysis %>%
+  filter(str_detect(conm, 'CHIPOTLE|DARDEN|DOLLAR GENERAL|HUNT \\(J|J ?B HUNT|HUNT J ?B'))
+n_no_patent_firms <- n_distinct(no_patent_firms$gvkey)
+n_no_patent_firm_years <- nrow(no_patent_firms)
+n_no_patent_patents <- sum(no_patent_firms$n_pat)
+
+apple_10k <- tribble(~item, ~official, 'at', 338516, 'rd', 16217)
+apple_comp <- analysis %>% filter(str_detect(conm, '^APPLE INC'), cyear == 2019)
+apple_at <- apple_comp$at[1]
+apple_rd <- apple_comp$rd[1]
+
+# Patents by class of count
+patent_buckets <-
+  analysis %>%
+  filter(n_pat > 0) %>%
+  mutate(
+    bucket = cut(
+      n_pat,
+      breaks = c(0, 1, 4, 9, 49, 99, 999, Inf),
+      labels = c('1', '2-4', '5-9', '10-49', '50-99', '100-999', '1,000+')
+    )
+  ) %>%
+  summarize(firm_years = n(), patents = sum(n_pat), .by = bucket) %>%
+  arrange(bucket) %>%
+  mutate(
+    share_firm_years = firm_years / sum(firm_years),
+    share_patents = patents / sum(patents)
+  )
+stopifnot(sum(patent_buckets$firm_years) == sum(analysis$n_pat > 0))
+small_fy_share <- sum(patent_buckets$share_firm_years[patent_buckets$bucket %in% c('1', '2-4')])
+small_pat_share <- sum(patent_buckets$share_patents[patent_buckets$bucket %in% c('1', '2-4')])
+big_fy_share <- patent_buckets$share_firm_years[patent_buckets$bucket == '1,000+']
+big_pat_share <- patent_buckets$share_patents[patent_buckets$bucket == '1,000+']
+
+top10_2019 <- analysis %>% filter(cyear == 2019) %>% slice_max(n_pat, n = 10)
+n_top10_high <- sum(top10_2019$pat_group == 'High')
+fy_counts <- count(analysis, cyear)
+car_by_year <- summarize(analysis, mean_car = mean(car), .by = cyear)
+car_low_year <- slice_min(car_by_year, mean_car, n = 1)
+car_high_year <- slice_max(car_by_year, mean_car, n = 1)
+fy_min_n <- min(fy_counts$n)
+fy_max_n <- max(fy_counts$n)
+
+se_rd_plain <- se_compare$se_plain_lm[se_compare$term == 'rd_at_w']
+se_rd_cluster <- se_compare$se_clustered_by_firm[se_compare$term == 'rd_at_w']
+n_se_larger <- sum(se_compare$se_clustered_by_firm > se_compare$se_plain_lm)
+```
+
+```{r table-labels, include = FALSE}
+# Table labels, etable needs '&' escaped
+dict <- c(
+  car = '12-month market-adjusted return',
+  bhar = 'BHAR (compounded)',
+  roa_next_w = 'ROA, year t+1',
+  roa_next2_w = 'ROA, year t+2',
+  pat_groupLow = 'Low patents',
+  pat_groupMid = 'Mid patents',
+  pat_groupHigh = 'High patents',
+  `cite_groupNot cited` = 'Not cited',
+  cite_groupLow = 'Low citations',
+  cite_groupMid = 'Mid citations',
+  cite_groupHigh = 'High citations',
+  size = 'Size (log market value)',
+  bm_w = 'Book-to-market',
+  rd_at_w = 'R\\&D / assets',
+  rd_missing = 'R\\&D missing (0/1)',
+  accruals_w = 'Accruals',
+  roa_w = 'ROA',
+  mom_w = 'Momentum',
+  log_pat = 'log(1 + patents)',
+  log_pat_stock = 'log(1 + patents since 2011)',
+  size_fye = 'Size at fiscal year-end',
+  cites_per_pat_w = 'Citations per patent',
+  cyear = 'Year',
+  `cyear^sic2` = 'Industry-by-year',
+  sic2 = 'Industry (2-digit SIC)',
+  gvkey = 'firm'
+)
+
+# kable escapes '&' itself
+labels_plain <- str_replace_all(dict, fixed('\\&'), '&')
+names(labels_plain) <- names(dict)
+
+sig_codes <- c('***' = 0.01, '**' = 0.05, '*' = 0.1)
+
+# Everyday company names, others shown as stored
+nice_names <- c(
+  'INTL BUSINESS MACHINES CORP' = 'IBM',
+  'MICROSOFT CORP' = 'Microsoft',
+  'ALPHABET INC' = 'Alphabet (Google)',
+  'GENERAL MOTORS CO' = 'General Motors',
+  'AT&T INC' = 'AT&T',
+  'HP INC' = 'HP',
+  '3M CO' = '3M',
+  'VERIZON COMMUNICATIONS INC' = 'Verizon',
+  'INTEL CORP' = 'Intel',
+  'FORD MOTOR CO' = 'Ford',
+  'APPLE INC' = 'Apple',
+  'AMAZON.COM INC' = 'Amazon',
+  'QUALCOMM INC' = 'Qualcomm',
+  'GE AEROSPACE' = 'General Electric',
+  'RTX CORP' = 'United Technologies (now RTX)',
+  'DELL TECHNOLOGIES INC' = 'Dell Technologies'
+)
+display_name <- function(x) coalesce(unname(nice_names[x]), x)
+
+# Controls shown as one 'Controls: Yes' row
+control_rows <- list(
+  'Controls' = c('^size$|^size_fye$|^Size', '^bm_w$|^Book', '^rd_at_w$|assets$', '^rd_missing$|missing',
+                 '^accruals_w$|^Accruals', '^roa_w$|^ROA$', '^mom_w$|^Momentum')
+)
+```
+
+# Summary {-}
+
+We test whether US companies that receive more patents earn higher stock returns in the following year. We also test whether the stock market misprices innovation. We combine WRDS US Patents, Compustat and CRSP for `r num(n_fy)` firm-years (one company in one year) from `r min(analysis$cyear)` to `r max(analysis$cyear)`. Each year at the end of June, the date used by Hirshleifer, Hsu and Li (2013), we place firms that received no patents in the previous calendar year in one group. We split the other firms into three equal groups by patents per dollar of assets. We then compare their stock returns from July to the following June after subtracting the market return. Firms in the top group beat firms without patents by `r pts(raw_gap)` percentage points a year when we add up the monthly returns. When we compare firms of similar size, book-to-market ratio, research and development (R&D) spending and profitability the gap is still `r pts(m3_high)` points (`r p_txt(m3_p)`). A p-value below 0.05 means that a gap of this size would be unlikely if the true gap were zero. Firms in the same year share market conditions, so we also run this comparison separately for each year and treat each year as one observation. The gap then averages `r pts(rbk('yearly'))` points`r if (yearly_sig) paste0(' (', p_txt(rbk_p('yearly')), ')') else paste0(' and is not statistically significant (', p_txt(rbk_p('yearly')), ')')`. When we compound the monthly returns the gap between similar firms is `r pts(m5_high)` points`r sig_note(m5_p)`. After adjusting for risk the monthly return of the top group over firms without patents is `r pct(alpha_ew['FF5'], 2)` when every stock counts equally (`r p_txt(alpha_ew_p['FF5'])`). The evidence that investors misprice patents is mixed. Without 2018 and 2019 the gap between similar firms falls to `r pts(rb_no_covid)` points`r sig_note(rb_no_covid_p)`. The return windows of these two years run from July 2019 to June 2021 and cover the 2020 crash and rebound. `r if (p1_high < 0 & p3_high < 0) 'Firms with many patents also report lower profits in the following two years than similar firms without patents.' else 'Firms with many patents do not report clearly higher profits in the following two years than similar firms without patents.'` We find no evidence that patents that are cited more often earn more. `r ml_sentence` We conclude that firms with many patents earned higher returns in our sample but we cannot tell whether this reflects mispricing or a reward for risk.
+
+# Introduction
+
+Innovation is one of the main ways companies create value. It is also one of the hardest things for investors to value. Companies record R&D spending as an expense in the year they spend it. Any payoff arrives years later and depends on uncertain technologies. A patent shows that research has produced something new. Whether the patent will turn into profits is much less clear. If investors find this information hard to process they may undervalue innovative firms. The share prices of these firms should then rise as the payoffs become visible. Hirshleifer, Hsu and Li (2013) and Cohen, Diether and Malloy (2013) make this argument.
+
+This report asks two questions. First, do firms that produce more patents or more influential patents earn higher stock returns in the following year? Second, does the stock market fully reflect the information in a firm's patents? A yes to the first question does not answer the second. Innovative firms may earn higher returns simply because they are riskier. For example, they are often small and young. A higher return for bearing more risk is not a mispricing. Later returns also do not measure all the value that innovation creates. A valuable invention can raise the share price when the news arrives and bring no higher return afterwards. Our tests ask whether prices keep moving after the patents are public.
+
+We use three databases from Wharton Research Data Services (WRDS). WRDS US Patents provides patents granted from 2011 to 2019 with their owners and citations. Compustat provides annual financial statements and CRSP provides monthly stock returns. Our final sample has `r num(n_fy)` firm-years from `r num(n_firms)` US companies. Each year we place firms without patents in one group and split the other firms into three equal groups by patents per dollar of assets. Following Hirshleifer, Hsu and Li (2013), we form the groups at the end of June and compare their stock returns over the following 12 months. We measure each return relative to the market return. We then compare firms with similar characteristics and test whether highly cited patents matter more. We also adjust for risk, test whether patents predict future profits and future returns and check how robust the results are.
+
+Firms with many patents did earn higher returns, both before and after we compare them with similar firms. `r if (!yearly_sig) 'The gap between similar firms is less certain when each year counts as one observation.' else ''` The evidence that investors misprice patents is mixed. The gap is smaller with compounded returns and without the windows of 2019 to 2021. Firms with many patents also do not report higher profits later and we find no evidence that citations matter. We cannot tell whether the higher returns reflect mispricing or a risk that the standard risk factors miss.
+
+Linking patents to companies needed one important correction. The WRDS link between patents and companies misses many large US firms that hold their patents in separate subsidiaries. For example, Microsoft had only `r num(msft_before)` patent in 2019 before our correction. We fixed this with `r n_rules` rules based on owner names. These rules moved `r num(n_moved)` patents to their parent companies. This matters for the patent counts of large firms. The main result does not depend on it (Section \@ref(robustness)).
+
+Section \@ref(literature-and-hypotheses) reviews earlier research and states our hypotheses. Sections \@ref(data) and \@ref(measuring-innovation-and-returns) describe the data and methods. Sections \@ref(descriptive-statistics) to \@ref(further-tests) present the results. Section \@ref(how-we-used-r) explains how we used R and Section \@ref(conclusion-and-limitations) concludes.
+
+# Literature and hypotheses
+
+## Innovation and firm value
+
+Patents are valuable to firms and the stock market recognises this. Hall, Jaffe and Trajtenberg (2005) show that a firm's market value is related to its stock of patents. It is even more closely related to the number of times later patents cite them. This suggests that citations measure how important a patent is. Kogan et al. (2017) measure the value of each patent from the stock price reaction on the day it is granted. They find that more valuable patents predict faster firm growth. Their patent values are also related to the number of citations a patent receives later. Both studies show that patents contain information that matters for firm value. The open question is whether share prices absorb this information at once or only slowly.
+
+## Is innovation mispriced?
+
+Several studies suggest that prices adjust slowly. Chan, Lakonishok and Sougiannis (2001) find that firms with R&D spending do not earn higher returns on average. However, firms with high R&D relative to their equity market value earn large excess returns. These firms tend to have poor past returns. This suggests that investors are too pessimistic about their research. Hirshleifer, Hsu and Li (2013) are our main benchmark. They measure "innovative efficiency" as patents or citations per dollar of R&D. From 1982 to 2008 firms with high efficiency earned higher future returns even after controlling for firm characteristics and risk. The effect was stronger among small firms and firms that few analysts follow. The authors conclude that limited investor attention contributes to the effect. Cohen, Diether and Malloy (2013) show that investors also ignore the past record of a firm in turning R&D into sales growth. A strategy that uses this record earns abnormal returns of about 11% a year. Together these studies predict that innovative firms earn higher future returns. Our measure differs from theirs in two ways. We scale patents by total assets rather than by R&D. We also use the patents granted in the most recent year rather than a past record.
+
+## Why the effect may be weaker today
+
+Return patterns tend to shrink once they are published and investors trade on them. McLean and Pontiff (2016) study 97 published predictors of stock returns. Their returns are 26% lower outside the original sample periods and 58% lower after publication. The innovation studies above use data up to the late 2000s. Hirshleifer, Hsu and Li (2013) circulated their paper as a working paper by 2011, before our first return window starts in July 2012. So our whole sample comes after the effect was known to researchers. It cannot show whether publication weakened the effect, but it shows whether the effect still existed in later years. Patent data also need care. Lerner and Seru (2022) warn that patent counts can mislead when patents are matched to firms incompletely or when recent patents have had too little time to be cited. We address both problems in Sections \@ref(data) and \@ref(measuring-innovation-and-returns).
+
+## Hypotheses
+
+Our hypotheses are about a slow drift in prices. If investors are slow to price innovation, the patents of a year should still predict returns after they are public. We do not test the price reaction on the day a patent is granted.
+
+- **H1 (number of patents).** Firms with more patents per dollar of assets in year $t$ earn higher market-adjusted returns from July of year $t+1$ to June of year $t+2$ than firms without patents.
+- **H2 (influence of patents).** Among firms with patents, firms whose patents are cited more often earn higher returns over the same window.
+- **H3 (mispricing).** If the return gap reflects slow pricing of innovation rather than a reward for risk, it remains after controls and risk adjustment. Patents should then also predict higher future profits. These tests can support mispricing but cannot prove it because a risk that the factors miss would also leave a gap.
+
+# Data
+
+## Data sources
+
+Table \@ref(tab:sources-table) lists our data. WRDS US Patents (Wharton Research Data Services, 2026) lists every US patent with its grant date, its owner and the citations it receives. Its link table connects patents to the Compustat company identifier (gvkey). Compustat (S&P Global Market Intelligence, 2026) provides annual financial statements. CRSP (Center for Research in Security Prices, 2026) provides monthly stock returns, prices, share types and the final returns of stocks that stop trading (delisting returns). CRSP also provides the link table between the Compustat and CRSP company identifiers. For the risk adjustment in Section \@ref(further-tests) we also download the Fama-French risk factors from WRDS (French, 2026).
+
+```{r sources-table}
+tribble(
+  ~database, ~table, ~use, ~period,
+  'WRDS US Patents', 'uspatents_meta', 'Patent number, type, grant date, owner name', paste0('Granted ', year(min(patents_all$grantdate)), '-', year(max(patents_all$grantdate))),
+  'WRDS US Patents', 'uspatents_gvkey_linking', 'Patent owner to Compustat gvkey', '',
+  'WRDS US Patents', 'uspatents_citations', 'Which patent cites which, and when', 'Cited patents granted 2011 on',
+  'Compustat', 'comp.funda', 'Total assets, R&D, income, book equity, accrual items, industry', paste0('Fiscal ', min(comp$fyear), '-', max(comp$fyear)),
+  'CRSP', 'crsp.msf, crsp.msi', 'Monthly stock returns, prices, shares and the market return', '2010-2021',
+  'CRSP', 'crsp.msenames, crsp.msedelist', 'Share type, exchange and delisting returns', '2010-2021',
+  'CRSP', 'crsp.ccmxpf_lnkhist', 'Compustat gvkey to CRSP permno link', '',
+  'Fama-French (WRDS)', 'ff.factors_monthly, ff.fivefactors_monthly', 'Monthly risk factors', '2011-2021'
+) %>%
+  kable(
+    col.names = c('Database', 'WRDS table', 'What we use', 'Period'),
+    booktabs = TRUE,
+    linesep = '',
+    format = tab_format,
+    caption = 'Data sources'
+  ) %>%
+  kable_styling(position = 'center', latex_options = 'hold_position', font_size = tab_font) %>%
+  column_spec(1, width = '2.4cm') %>%
+  column_spec(2, width = '4cm') %>%
+  column_spec(3, width = '5cm') %>%
+  column_spec(4, width = '2.6cm')
+```
+
+## Linking patents to companies
+
+WRDS links each patent to the gvkey of its owner. We compared our 2019 patent counts with the IFI Claims ranking of US patent recipients (IFI Claims Patent Services, 2020). Most large firms matched closely but some did not. For example, Microsoft had only `r num(msft_before)` patent in 2019 against `r num(ifi_msft)` in the IFI Claims ranking. Many large US companies hold their patents in separate subsidiaries such as Microsoft Technology Licensing, LLC. The WRDS link table leaves many of these subsidiaries unlinked.
+
+To fix this, we searched the WRDS patent data for owners that the patent office codes as US companies (a group that also includes universities). We kept the 40 names with the most patents that WRDS leaves unlinked and the 40 with the most patents that it links to a company outside our Compustat data. We checked each name with more than 500 patents and wrote a rule for it if it belonged to the same US-listed parent company from 2010 to 2021. Appendix \@ref(owner-corrections) shows the largest names and all `r n_rules` rules. Each rule is a text pattern that must match the start of the owner name. For example, the pattern MICROSOFT matches every owner name that starts with that word. A rule changes a patent only if WRDS left it unlinked or linked it to a company outside our Compustat data. This means that no patent is counted twice. When a parent company appears under two gvkeys we use the one whose fiscal year covers the grant date. The rules move `r num(n_moved)` patents to their parent companies. Table \@ref(tab:fix-table) shows the effect for 2019. Microsoft rises to `r num(msft_after)` patents against its official count of `r num(ifi_msft)`. IBM stays at `r num(ibm_after)` patents (official count `r num(ifi_ibm)`) because WRDS already linked its patents correctly.
+
+```{r fix-table}
+fix_table %>%
+  mutate(conm = display_name(conm)) %>%
+  select(conm, before, after) %>%
+  kable(
+    col.names = c('Company', 'WRDS link only', 'After our corrections'),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'Patents granted in calendar 2019 to large US companies, before and after our owner corrections'
+  ) %>%
+  kable_styling(position = 'center', latex_options = 'hold_position')
+```
+
+## Building the sample
+
+Table \@ref(tab:attrition-table) shows how many firm-years remain after each step. We start from `r num(n_start)` Compustat firm-years. We use Compustat's standard screens so that each firm-year has one set of consolidated annual accounts. We keep fiscal years that end in 2011 to 2019. The calendar year of the year-end is our year $t$. We drop fiscal years shortened by a change of year-end because their figures cover less than 12 months. We drop firms that report in other currencies because their figures are not comparable with US dollar figures. We also drop financial firms and utilities because their accounts and their reasons to patent differ greatly from other firms. Firm-years without positive total assets are dropped as well (`r num(drop_assets)` firm-years). Most of these records contain no financial data.
+
+We then link each firm-year to its stock using the CRSP-Compustat link table. The link must be valid at the end of June of year $t+1$, when we form the groups. This step removes `r num(drop_link)` firm-years without a listed stock. We keep ordinary shares of US companies (CRSP share codes 10 and 11) listed on the NYSE, AMEX or NASDAQ. This leaves out funds, trusts and foreign companies. Their share prices depend on other things such as the assets a fund holds. We drop stocks priced below USD 1 at the end of June of year $t+1$. Such penny stocks are costly to trade and have very noisy returns. The final sample has `r num(n_fy)` firm-years from `r num(n_firms)` firms. Compustat's industry code is missing for `r num(n_sic_missing)` of these firm-years. We cannot check whether they are financial firms or utilities. We keep them, but they drop out of the regressions with industry effects.
+
+```{r attrition-table}
+attrition %>%
+  kable(
+    col.names = c('Step', 'Firm-years', 'Firms'),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'Firm-years and firms kept at each step of the sample construction'
+  ) %>%
+  kable_styling(position = 'center', latex_options = c('hold_position', 'scale_down'))
+```
+
+Of the `r num(pairs_total)` patent-company pairs (WRDS links plus our corrections, with a patent of two owners counted once for each), `r pct(pairs_final / pairs_total, 0)` end up in our final sample. Most of the others belong to owners outside our Compustat data such as foreign companies or companies that were not US-listed in our years (`r pct(pairs_not_comp / pairs_total, 0)`). The rest belong to firm-years removed by the filters above, such as financial firms or firms without a US-listed stock.
+
+## Cleaning decisions
+
+- **Grant date, not application date.** Patent applications are usually kept secret until they are published or granted. Counting patents by application date would use information that investors did not have. Following Hirshleifer, Hsu and Li (2013), we date each patent by its grant date.
+- **Utility patents only.** Design and plant patents protect the appearance of products and new plant varieties. They do not protect inventions.
+- **Duplicate links removed.** The WRDS link table repeats some patent-company pairs. We keep one row per pair so that no patent or citation is counted twice.
+- **Missing R&D.** Many firms leave R&D expense blank. Koh and Reeb (2015) show that a blank R&D does not always mean no research. We set it to zero and add an indicator for missing R&D so that these firms can differ from firms that report zero.
+- **Accruals.** Accruals are the part of earnings that has not yet been received or paid in cash. We compute them following Sloan (1996). We treat missing short-term debt or taxes payable as zero instead of dropping the firm. Small firms often leave these items blank when they have none.
+- **Extreme values.** We cap book-to-market, R&D to assets, accruals, return on assets (ROA), momentum and the patent ratios at their 1st and 99th percentiles within each year. Table \@ref(tab:controls-table) defines these variables. This stops a few extreme firms from driving the results.
+- **Delisted stocks.** When a stock stops trading we add its final (delisting) return from CRSP. If this return is missing for a forced delisting (CRSP codes 500 to 599) we set it to -30% following Shumway (1997). For the rest of the window the money earns the market return. The same holds for any other month without a CRSP return. As a result, failed firms stay in the sample.
+- **Citations.** We count only citations that do not come from the firm's own patents. A firm citing its own patents says little about their importance. We identify the owner of a citing patent with the WRDS link. When WRDS does not link the citing patent, a citation between two units of the same parent counts as an outside citation (Section \@ref(conclusion-and-limitations)).
+
+## Data checks
+
+We checked the data against outside sources and computed key numbers in a second way.
+
+- **Patent counts.** Our 2019 counts are close to the IFI Claims ranking for IBM (`r num(ibm_after)` against `r num(ifi_ibm)`) and for Microsoft after our corrections (`r num(msft_after)` against `r num(ifi_msft)`).
+- **Accounting data.** Apple's fiscal 2019 total assets and R&D expense in our data are USD `r num(apple_at)` million and USD `r num(apple_rd)` million. Its annual report (Apple Inc., 2019) shows USD `r num(apple_10k$official[1])` million and USD `r num(apple_10k$official[2])` million.
+- **Firms unlikely to patent.** `r if (n_no_patent_firms == 4) 'The restaurant chains Chipotle and Darden, the discount retailer Dollar General and the trucking firm J.B. Hunt' else paste('The firms', paste(str_to_title(unique(no_patent_firms$conm)), collapse = ', '))` have `r num(n_no_patent_patents)` patents in total across their `r num(n_no_patent_firm_years)` firm-years.
+- **Computing twice.** We compute the main return gap with two different methods in R. The report stops with an error if the two results differ (Section \@ref(how-we-used-r)).
+
+# Measuring innovation and returns
+
+## Innovation
+
+For each firm and year $t$ we count the utility patents granted to the firm from January to December of year $t$. Large firms receive more patents simply because they are large. To adjust for this, our main measure is patents per USD 1 billion of total assets. We call this ratio patent intensity. We scale by assets rather than by market value. Market value contains the share price and would mix the patent measure with how investors value the firm. We do not scale by R&D as Hirshleifer, Hsu and Li (2013) do because many firms leave R&D blank or report none. In each year firms with no patents form the *None* group (`r pct(share_none, 0)` of firm-years). They all have zero patents and cannot be ranked, so they form a group of their own. We split firms with at least one patent into three equal-sized groups by patents per dollar of assets: *Low*, *Mid* and *High*. We write these four group names with a capital letter throughout, for example the None group or High firms. Hirshleifer, Hsu and Li (2013) also use three groups. We form the groups separately for each year so that each firm is compared only with firms from the same year. Trends in patenting over time then do not affect the groups. A firm can be in the High group because it has many patents or because it has few assets. For this reason we also use the plain number of patents (Section \@ref(comparing-similar-firms)).
+
+To measure how important the patents of a firm are, we count the citations they receive from the patents of other companies during year $t$. We divide this count by the number of patents the firm has received since January 2011 (citations per patent). Firms with patents but no citations form a separate *Not cited* group. Newer patents have had less time to be cited, so we again compare firms only within the same year. We also start the citation tests in 2013. Our patent data begin in 2011, so we can only count citations to patents granted from 2011 on. In 2011 the patents in our data are less than a year old and in 2012 at most two years old. Few of them have been cited yet, so almost every firm would look uncited. From 2013 the data contain patents from at least two earlier years that have had time to collect citations. A firm whose first patent arrives in 2013 or later still has only young patents. Comparing firms within the same year and holding the number of patents fixed limits this problem. Lerner and Seru (2022) discuss this problem with recent patents.
+
+## Timing of the groups and the return window
+
+Our hypothesis is that investors are slow to price the information in patents (Section \@ref(literature-and-hypotheses)). This is a question about a slow drift in prices. Does public information predict returns over the following months? It is not a question about how prices react on the day a patent is granted. Kogan et al. (2017) study that reaction. To test for a slow drift we follow the timing of Hirshleifer, Hsu and Li (2013). It is the convention of Fama and French (1993) for yearly portfolios. Every firm uses the same dates:
+
+- **Patents (year $t$).** We count the patents granted from January to December of year $t$. A patent is public on the day it is granted, so all of these patents are public by 31 December of year $t$.
+- **Accounting data (year $t$).** We use the annual report for the fiscal year that ends in calendar year $t$. US companies must file this report (Form 10-K) within 60 to 90 days of the year-end depending on their size (U.S. Securities and Exchange Commission, 2026). The report for a December year-end is public by the end of March of year $t+1$.
+- **Formation (end of June of year $t+1$).** We form the patent groups and measure firm size and past returns at this date. All of the information above is public by then.
+- **Return window (July of year $t+1$ to June of year $t+2$).** We hold the stocks of each group for 12 months. The groups are then formed again with the information of the next year.
+
+For example, for $t = 2018$ we count the patents granted in 2018 and use the annual reports for fiscal years that end in 2018. We form the groups at the end of June 2019 and measure returns from July 2019 to June 2020.
+
+This window fits our hypothesis for three reasons. First, a patent granted early in year $t$ has been public for more than a year when the window starts. This is intended. If prices absorbed the information at once, the patents of year $t$ could not predict returns from July of year $t+1$ and we would find no gap. A gap in our window means that prices kept moving long after the information was public. This is the slow drift that limited attention predicts. Second, every firm is compared using the same information and in the same market conditions. Third, the common date gives one portfolio for each month. We use these monthly portfolios for the risk adjustment in Section \@ref(further-tests).
+
+We do not start each window at a fixed time after the firm's own year-end. Sloan (1996) does this for accruals because accruals become public only with the annual report. Patents are public on the day they are granted, so the annual report should not decide when a patent signal starts. We need the annual report only for the accounting controls. We wait until June rather than forming the groups in January because the reports of firms with a December year-end are not all public until the end of March. Hirshleifer, Hsu and Li (2013, footnote 19) state that forming their groups at the end of February gives similar results. We keep the end of June so that our results can be compared with theirs. For the few firms whose fiscal year ends early in year $t+1$ a newer report may already be public in June. We still use the report for the year that ends in year $t$. The patents and the accounting data then cover the same calendar year for most firms.
+
+## Return measure
+
+The 12-month market-adjusted return of firm $i$ for year $t$ is
+$$CAR_{i,t} = \sum_{k=1}^{12} \left( r_{i,k} - r_{m,k} \right)$$
+where $r_{i,k}$ is the return of the stock in month $k$ of the window (from July of year $t+1$) and $r_{m,k}$ is the CRSP value-weighted market return. The value-weighted market return gives larger companies more weight. A positive CAR means that the monthly returns of the stock were above those of the market on average. We also report the buy-and-hold abnormal return (BHAR). It compounds the monthly returns instead of adding them.
+$$BHAR_{i,t} = \prod_{k} (1 + r_{i,k}) - \prod_{k} (1 + r_{m,k}).$$
+Compounding measures more exactly what an investor earns over a year. Suppose the market is flat while a stock rises 50% in one month and falls 40% in the next. Its CAR is +10 percentage points but an investor ends with 90 cents for each dollar. Barber and Lyon (1997) prefer compounded returns because they match what an investor earns. They also show that compounded returns are strongly skewed and that this makes their tests less reliable. CAR equals twelve times the average monthly market-adjusted return. So it matches the monthly portfolio tests in Section \@ref(risk-adjustment). We report both measures and treat a result as solid only where both agree. The two measures can differ most for volatile stocks such as those in the High group. We report differences between returns in percentage points. For example, 5% minus 2% is a difference of 3 percentage points.
+
+As a check we count the monthly returns in each window. Of the `r num(n_fy)` windows, `r num(n_full_windows)` have all 12 monthly stock returns. Of the `r num(n_incomplete)` incomplete windows, `r num(n_incomplete_delisted)` include a delisting. We add the delisting return in the month it occurs. The other `r num(n_incomplete - n_incomplete_delisted)` incomplete windows (`r pct((n_incomplete - n_incomplete_delisted) / n_fy)` of all windows) miss a CRSP return for another reason such as a trading halt. In any month without a stock return the money earns the market return. The market-adjusted return for that month is then zero and the firm stays in the sample.
+
+## Tests
+
+We use regressions throughout. A regression estimates how returns change with one variable while other variables (the controls) are held fixed. We estimate them by ordinary least squares (OLS), the standard regression method. A standard error measures how precisely a coefficient is estimated. A p-value measures how likely a result at least this large would be if the true effect were zero. We call a result statistically significant when its p-value is below 0.05.
+
+1. **Group averages.** We regress $CAR_{i,t}$ on four indicators for the patent groups without a constant. Each coefficient is then the mean return of one group. We test whether the High mean equals the None mean with `linearHypothesis`. The standard errors are clustered by firm (see test 3).
+2. **The gap year by year.** All stocks in the same year face the same market conditions, so the returns of different firms in the same year are related. For this test we treat each year as one observation. Following the idea of Fama and MacBeth (1973), we test whether the average yearly High-minus-None gap differs from zero. This is a more cautious test than test 1.
+3. **Regressions with controls.** We estimate
+$$CAR_{i,t} = \beta_L Low_{i,t} + \beta_M Mid_{i,t} + \beta_H High_{i,t} + \gamma' X_{i,t} + \alpha_t + \alpha_j + \varepsilon_{i,t}$$
+where $X_{i,t}$ holds the controls in Table \@ref(tab:controls-table), $\alpha_t$ is a year effect and $\alpha_j$ is an industry effect (based on the 2-digit Standard Industrial Classification code, SIC). Two digits give broad industries such as chemicals and drugs (28) or software and business services (73). Finer codes would leave many industries with only a few firms in a year. The year effects remove what all firms share in a given year, such as a market-wide boom. The industry effects remove differences between industries that last over the whole sample. Each year has its own effect and each industry has its own effect, and a firm gets the sum of the two. As a check, Section \@ref(robustness) instead gives each industry in each year its own effect. The None group is left out of the patent indicators, so $\beta_L$, $\beta_M$ and $\beta_H$ measure how much more the Low, Mid and High firms earn than None firms that are otherwise alike. The same firm appears in up to nine years so its returns are not independent across years. To allow for this, we cluster the standard errors by firm (Petersen, 2009). Clustering by firm does not allow for the returns of different firms in the same year being related. With only nine years we cannot also cluster by year. Section \@ref(robustness) instead runs the regression separately in each year and treats each year as one observation. Petersen (2009) discusses both approaches. We also rerun the regression with Low as the comparison group. The High coefficient then compares High with Low firms. Both groups have patents.
+4. **Citations.** We repeat the regressions with citation groups. We also add citations per patent next to the number of patents of the year and the number of patents since 2011.
+5. **Further tests.** Section \@ref(further-tests) adds four tests: risk adjustment, future profits, prediction of later returns and robustness checks. We explain each one where we report its results.
+
+## Controls
+
+A control is needed when a characteristic both predicts returns and differs between the patent groups. Without it patents would get the credit for that characteristic. Table \@ref(tab:controls-table) lists our controls.
+
+```{r controls-table}
+tribble(
+  ~control, ~definition, ~why,
+  'Size', 'Log market value of all share classes at the end of June of year t+1', 'Small and large stocks earn different returns, and High firms are mostly small',
+  'Book-to-market', 'Book equity / market value at year-end', 'Cheap (value) and expensive (growth) stocks earn different returns',
+  'R&D / assets', 'R&D expense / total assets, plus a missing-R&D indicator', 'Patents come from R&D. We want the effect of patents beyond research spending',
+  'Accruals', 'Earnings not yet received in cash (Sloan 1996) / average assets', 'Firms with high accruals earn lower later returns',
+  'ROA', 'Income before extraordinary items / total assets', 'Profitable firms tend to earn higher returns and many High firms lose money',
+  'Momentum', 'Stock return from July of year t to May of year t+1 (months -12 to -2). The latest month is skipped because one-month returns tend to reverse', 'Recent winners tend to keep winning for a while',
+  'Year and industry', 'Year and 2-digit SIC effects', 'Some years and industries do better for reasons unrelated to patents'
+) %>%
+  kable(
+    col.names = c('Control', 'Definition', 'Why we control for it'),
+    booktabs = TRUE,
+    linesep = '',
+    format = tab_format,
+    caption = 'Control variables'
+  ) %>%
+  kable_styling(position = 'center', latex_options = 'hold_position', font_size = tab_font) %>%
+  column_spec(2, width = '5cm') %>%
+  column_spec(3, width = '6.5cm')
+```
+
+# Descriptive statistics
+
+The sample has between `r num(fy_min_n)` and `r num(fy_max_n)` firms a year (Table \@ref(tab:year-table)). The share of firms with at least one patent in the year `r if (share_patent_last > share_patent_first) 'rises' else 'falls'` from `r pct(share_patent_first)` in 2011 to `r pct(share_patent_last)` in 2019. Over the whole sample `r pct(share_none, 0)` of firm-years are in the None group.
+
+```{r year-table}
+analysis %>%
+  summarize(
+    firm_years = n(),
+    with_patents = sum(has_patent),
+    share_with_patents = mean(has_patent) * 100,
+    patents = sum(n_pat),
+    mean_car = mean(car) * 100,
+    .by = cyear
+  ) %>%
+  arrange(cyear) %>%
+  mutate(cyear = as.character(cyear)) %>%  # avoid 2,011
+  kable(
+    col.names = c('Year t', 'Firm-years', 'With patents', 'With patents (%)',
+                  'Patents', 'Mean return (%)'),
+    digits = c(0, 0, 0, 1, 0, 1),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'The sample by year (the mean return is the 12-month market-adjusted return from July of year t+1)'
+  ) %>%
+  kable_styling(position = 'center', latex_options = 'scale_down')
+```
+
+The average market-adjusted return differs greatly from year to year. It ranges from `r pct(car_low_year$mean_car)` in `r car_low_year$cyear` to `r pct(car_high_year$mean_car)` in `r car_high_year$cyear`. The market return gives large companies more weight while the average across firms gives every firm the same weight. These swings mostly show whether small stocks did better or worse than large stocks in that year. Our regressions include year effects so that these swings do not drive the results. Table \@ref(tab:summary-table) summarises the main variables.
+
+```{r summary-table}
+summary_vars <-
+  tribble(
+    ~variable, ~label,
+    'n_pat', 'Patents in the year',
+    'pat_per_bn_w', 'Patents per USD 1bn assets',
+    'cites_ext', 'Citations from other firms',
+    'me_bn', 'Market value (USD bn)',
+    'size', 'Size (log market value)',
+    'bm_w', 'Book-to-market',
+    'rd_at_w', 'R&D / assets',
+    'accruals_w', 'Accruals',
+    'roa_w', 'ROA',
+    'mom_w', 'Momentum',
+    'car', '12-month return (CAR)',
+    'bhar', '12-month return (BHAR)'
+  )
+
+analysis %>%
+  mutate(me_bn = me_firm / 1000) %>%
+  select(all_of(summary_vars$variable)) %>%
+  pivot_longer(everything(), names_to = 'variable') %>%
+  summarize(
+    n = sum(!is.na(value)),
+    mean = mean(value, na.rm = TRUE),
+    sd = sd(value, na.rm = TRUE),
+    p25 = quantile(value, 0.25, na.rm = TRUE),
+    median = median(value, na.rm = TRUE),
+    p75 = quantile(value, 0.75, na.rm = TRUE),
+    .by = variable
+  ) %>%
+  inner_join(summary_vars, by = 'variable') %>%
+  mutate(variable = factor(variable, levels = summary_vars$variable)) %>%
+  arrange(variable) %>%
+  # counts with one decimal, USD billions with two, ratios with three
+  mutate(
+    d = case_when(variable %in% c('n_pat', 'pat_per_bn_w', 'cites_ext') ~ 1, variable == 'me_bn' ~ 2, .default = 3),
+    across(c(mean, sd, p25, median, p75), ~ case_when(d == 1 ~ num(.x, 1), d == 2 ~ num(.x, 2), .default = num(.x, 3))),
+    n = num(n)
+  ) %>%
+  select(label, n, mean, sd, p25, median, p75) %>%
+  kable(
+    col.names = c('Variable', 'N', 'Mean', 'SD', 'P25', 'Median', 'P75'),
+    align = c('l', rep('r', 6)),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'Summary statistics, all firm-years (ratios capped at the 1st and 99th percentile within each year)'
+  ) %>%
+  kable_styling(position = 'center', latex_options = 'scale_down')
+```
+
+Patents are highly concentrated. Among firm-years with at least one patent the median firm receives `r num(med_pat_patenting)` patents a year and the 99th percentile receives `r num(p99_pat_patenting)`. The top 1% of all firm-years account for `r pct(top1_share)` of all patents in the sample. Figure \@ref(fig:patents-fig) shows this concentration. Firm-years with one to four patents make up `r pct(small_fy_share, 0)` of firm-years with patents but receive only `r pct(small_pat_share)` of the patents. The `r pct(big_fy_share)` of firm-years with 1,000 or more patents receive `r pct(big_pat_share, 0)` of the patents. The largest patent holder in 2019 was IBM with `r num(top_2019$n_pat)` patents (Table \@ref(tab:top-table)). The High group is not simply the largest patent holders because we scale patents by assets. Of the ten largest patent holders in 2019, `r n_top10_high` are in the High group.
+
+```{r patents-fig, out.width = '100%', fig.height = 4, fig.cap = 'How patents are spread across firm-years. For each class of patents granted in the year the bars show the share of firm-years with patents and the share of all patents.'}
+patent_buckets %>%
+  pivot_longer(
+    c(share_firm_years, share_patents),
+    names_to = 'measure',
+    values_to = 'share'
+  ) %>%
+  mutate(
+    measure = if_else(measure == 'share_firm_years', 'Share of firm-years', 'Share of all patents'),
+    measure = factor(measure, levels = c('Share of firm-years', 'Share of all patents'))
+  ) %>%
+  ggplot(aes(x = bucket, y = share, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.8) +
+  geom_text(
+    aes(label = pct(share)),
+    position = position_dodge(width = 0.8),
+    vjust = -0.4, size = 2.8
+  ) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.1))) +  # bars start on the axis
+  scale_fill_manual(values = c('Share of firm-years' = navy, 'Share of all patents' = pink)) +
+  labs(
+    x = 'Patents granted to the firm in the year',
+    y = 'Share of total',
+    fill = NULL,
+    caption = paste0('Firm-years with at least one patent, 2011-2019.\n', source_note)
+  ) +
+  theme_report
+```
+
+```{r top-table}
+analysis %>%
+  filter(cyear == 2019) %>%
+  slice_max(n_pat, n = 10) %>%
+  transmute(conm = display_name(conm), n_pat, pat_per_bn, pat_group, me_bn = me_firm / 1000) %>%
+  kable(
+    col.names = c('Company', 'Patents', 'Patents per USD 1bn assets', 'Patent group', 'Market value (USD bn)'),
+    digits = c(0, 0, 1, 0, 1),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'The ten firms with the most patents in 2019'
+  ) %>%
+  kable_styling(position = 'center', latex_options = 'scale_down')
+```
+
+The groups also differ in other ways (Table \@ref(tab:profile-table)). The median High firm has a market value of only USD `r num(me_high)` million. The median is USD `r num(me_low)` million in the Low group and USD `r num(me_none)` million among firms without patents. The median High firm spends `r pct(rdat_high)` of its assets on R&D. Its return on assets (ROA) is negative at `r pct(roa_high)` against `r pct(roa_none)` for None firms. Its book-to-market ratio is low (`r num(bm_high, 2)` against `r num(bm_none, 2)`). A low ratio means that investors value the firm well above its accounting book value. This is typical of growth firms that investors expect to grow quickly. Each of these characteristics predicts returns on its own. A simple comparison of High and None firms could give patents the credit for a size, growth or profitability effect. Section \@ref(main-results) addresses this by comparing firms with similar characteristics.
+
+```{r profile-table}
+group_profile %>%
+  mutate(median_rd_at = median_rd_at * 100, median_roa = median_roa * 100) %>%
+  kable(
+    col.names = c('Group', 'Firm-years', 'Patents', 'Per USD 1bn', 'Value (USD m)',
+                  'B/M', 'R&D/assets (%)', 'ROA (%)'),
+    digits = c(0, 0, 0, 1, 0, 2, 1, 1),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'Who is in each patent group. All figures are medians. Per USD 1bn is patents per USD 1bn of assets, value is market value and B/M is book-to-market'
+  ) %>%
+  kable_styling(position = 'center', latex_options = 'scale_down')
+```
+
+# Main results
+
+## Returns by patent group
+
+Average 12-month market-adjusted returns rise across the groups. They are `r pct(mean_none)` for firms without patents and `r pct(mean_low)`, `r pct(mean_mid)` and `r pct(mean_high)` for the Low, Mid and High groups (Table \@ref(tab:group-returns-table)). The gap between the High and None groups is `r pts(raw_gap)` percentage points. Table \@ref(tab:group-returns-table) also gives the standard error of each mean. We obtain the means from a regression of the return on the four group indicators without a constant. Their standard errors are clustered by firm. With these standard errors the High-minus-None gap is statistically significant (`r p_txt(ps9_p)`). Section \@ref(the-gap-year-by-year) gives a more cautious test.
+
+The median return gives a smaller gap. The median High firm earns `r pct(med_high)` against `r pct(med_none)` for None firms. This is a gap of only `r pts(med_high - med_none)` points. A few large winners raise the High mean above the median. This is why the High diamond (the mean) lies above the line inside its box (the median) in Figure \@ref(fig:returns-box-fig). The figure also shows that the gaps between groups are small compared with the spread within each group. Half of all firm-years earn between `r pct(car_q25)` and `r pct(car_q75)`. Weighting firms by market value gives a gap of `r pts(vw_high - vw_none)` points. With this weighting the Mid group earns `r pct(vw_mid)` and the High group `r pct(vw_high)`. Compounding the monthly returns gives a gap of `r pts(bhar_high - bhar_none)` points.
+
+```{r group-returns-table}
+group_returns %>%
+  mutate(se_mean = se_means[paste0('pat_group', pat_group)], .after = mean_car) %>%
+  mutate(across(c(mean_car, se_mean, median_car, vw_car, mean_bhar), ~ .x * 100)) %>%
+  kable(
+    col.names = c('Group', 'Firm-years', 'Mean (%)', 'Std. error (%)', 'Median (%)',
+                  'Value-weighted mean (%)', 'Mean BHAR (%)'),
+    digits = 1,
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = '12-month market-adjusted return by patent group, 2011-2019. Returns run from July 2012 to June 2021. Std. error is the standard error of the mean, clustered by firm'
+  ) %>%
+  kable_styling(position = 'center', latex_options = c('hold_position', 'scale_down'))
+```
+
+```{r returns-box-fig, fig.cap = 'Distribution of 12-month market-adjusted returns by patent group. Each box holds the middle half of firm-years (25th to 75th percentile). The line inside the box is the median (the typical firm) and the diamond is the mean (the average). The whiskers reach the furthest firm-years within 1.5 times the box height.'}
+box_labels <-
+  group_returns %>%
+  mutate(label = paste0(pat_group, '\nmean ', pct(mean_car), '\nmedian ', pct(median_car)))
+
+analysis %>%
+  ggplot(aes(x = pat_group, y = car)) +
+  geom_hline(yintercept = 0, linetype = 'dashed', color = 'grey50') +
+  geom_boxplot(outlier.shape = NA, fill = 'grey90', width = 0.6) +
+  geom_point(
+    data = group_returns,
+    aes(y = mean_car),
+    shape = 23, size = 3, color = dark_red, fill = pink
+  ) +
+  scale_x_discrete(labels = setNames(box_labels$label, box_labels$pat_group)) +
+  scale_y_continuous(labels = percent) +
+  coord_cartesian(ylim = c(-1, 1)) +  # zoom only, no data dropped
+  labs(
+    x = 'Patent group (patents per $1bn of assets, ranked within each year)',
+    y = '12-month market-adjusted return',
+    caption = paste0('Years 2011-2019. The axis is cut at -100% and +100%.\n', source_note)
+  ) +
+  theme_report
+```
+
+## The gap year by year
+
+The gap is positive in `r pos_ew` of the `r n_years` years (Figure \@ref(fig:yearly-gap-fig)). When each year counts as one observation the average equal-weighted gap is `r pts(mean(yearly_gap$gap_ew))` points (`r p_txt(gap_test_ew$p.value)`). This p-value is larger than in Section \@ref(returns-by-patent-group) because nine years give much less information than `r num(n_fy)` firm-years whose returns are related within each year. The value-weighted gap is positive in `r pos_vw` of the `r n_years` years and averages `r pts(mean(yearly_gap$gap_vw))` points (`r p_txt(gap_test_vw$p.value)`). The two largest gaps come in `r top_years$cyear[1]` and `r top_years$cyear[2]` (`r pts(top_years$gap_ew[1])` and `r pts(top_years$gap_ew[2])` points). The windows of 2018 and 2019 run from July 2019 to June 2021. They cover the COVID crash and the rebound that favoured small growth and technology stocks. The gaps in these two years are `r pts(gap_2018)` and `r pts(gap_2019)` points.
+
+```{r yearly-gap-fig, fig.cap = 'Return gap between High-patent and no-patent firms by year. Each bar is the gap in 12-month returns from July of year t+1 to June of year t+2. The shaded years have return windows that cover the 2020 crash and the 2020-21 rebound.'}
+yearly_gap %>%
+  select(cyear, `Equal-weighted` = gap_ew, `Value-weighted` = gap_vw) %>%
+  pivot_longer(-cyear, names_to = 'weighting', values_to = 'gap') %>%
+  ggplot(aes(x = cyear, y = gap, fill = weighting)) +
+  annotate('rect', xmin = 2017.5, xmax = 2019.5, ymin = -Inf, ymax = Inf, alpha = 0.15, fill = 'grey50') +
+  annotate('text', x = 2018.5, y = -Inf, label = 'Windows in\n2019-21', vjust = -0.4, size = 3) +
+  geom_col(position = 'dodge', width = 0.7) +
+  geom_hline(yintercept = 0) +
+  scale_x_continuous(breaks = 2011:2019) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c('Equal-weighted' = navy, 'Value-weighted' = pink)) +
+  labs(
+    x = 'Year t (returns from July of year t+1 to June of year t+2)',
+    y = 'High minus None, 12-month return',
+    fill = NULL,
+    caption = source_note
+  ) +
+  theme_report
+```
+
+## Comparing similar firms
+
+Table \@ref(tab:main-table) compares firms that are otherwise alike. With year effects only (column 1) the High coefficient is `r pts(m1_high)` points (`r p_txt(m1_p)`). Adding the firm controls reduces it to `r pts(m2_high)` points (column 2). Adding industry effects reduces it further to `r pts(m3_high)` points (column 3, `r p_txt(m3_p)`). Column 3 uses `r num(nobs(m3))` of the `r num(n_fy)` firm-years. The other `r num(n_dropped_m3)` miss a control. Book-to-market is missing when book equity is not positive, accruals need the previous year's balance sheet, momentum needs at least eight months of past returns and some firms have no industry code. These firm-years are not a random sample, so we rerun column 1 on the firm-years of column 3. The High coefficient is then `r pts(m1_same_high)` points. The controls and industry effects lower it by `r pct(share_gap_explained, 0)` on the same firm-years. `r if (pts(m3_low) == pts(m3_mid)) paste('The Low and Mid coefficients both fall to', pts(m3_low), 'points.') else paste0('The Low and Mid coefficients fall to ', pts(m3_low), ' and ', pts(m3_mid), ' points.')` Neither is statistically significant at the 5% level. When we make Low the comparison group instead of the None group, High firms earn `r pts(hl_m3$est)` points more than Low firms (`r p_txt(hl_m3$p)`). This compares firms that all have patents.
+
+```{r main-table, results = 'asis', eval = knitr::is_latex_output()}
+etable(
+  m1, m2, m3, m4, m5,
+  tex = TRUE,
+  dict = dict,
+  digits = 'r3',
+  digits.stats = 'r3',
+  se.below = TRUE,
+  fitstat = ~ n + r2,
+  signif.code = sig_codes,
+  title = 'Regressions of 12-month market-adjusted returns on patent groups with controls',
+  label = 'tab:main-table',
+  notes = 'The comparison group is the None group (no patents in year t). Column 5 repeats column 3 with compounded returns (BHAR).',
+  tpt = TRUE,
+  placement = 'htbp'
+)
+```
+
+```{r main-table-html, eval = !knitr::is_latex_output()}
+etable(m1, m2, m3, m4, m5, tex = FALSE, markdown = FALSE, dict = dict, digits = 'r3', digits.stats = 'r3',
+       se.below = TRUE, fitstat = ~ n + r2, signif.code = sig_codes) %>%
+  html_reg(
+    caption = 'Regressions of 12-month market-adjusted returns on patent groups with controls',
+    label = 'main-table',
+    note = 'The comparison group is the None group (no patents in year t). Column 5 repeats column 3 with compounded returns (BHAR). Standard errors clustered by firm in parentheses. *** p < 0.01, ** p < 0.05, * p < 0.1.'
+  )
+```
+
+
+Most controls have the expected signs. Firms with more R&D earn more. An increase of 10 percentage points in R&D relative to assets goes with a return that is `r pts(m3_rd * 0.1)` points higher`r sig_note(m3_rd_p)`. More profitable firms also earn more (`r pts(m3_roa * 0.1)` points per 10 points of ROA). Firms with high accruals earn less, as Sloan (1996) found (`r pts(-m3_acc * 0.1)` points less per 10 points of accruals). Firms that leave R&D blank earn `r pts(-m3_rdmiss)` points less. `r if (m3_mom < 0) 'Momentum has a negative sign, against the usual pattern. Stocks that rose most over the past year earned less in our windows.' else 'Stocks that rose most over the past year also earned more in our windows.'` Column 4 measures innovation by the log number of patents instead of groups. It answers the question of the topic most directly because it does not scale by assets. More patents go with higher returns (`r p_txt(m4_p)`). A firm with twice as many patents earns about `r pts(m4_logpat * log(2))` points more. Among firm-years with at least one patent the coefficient is `r num(m4_pos_logpat, 3)` (`r p_txt(m4_pos_p)`)`r if (m4_pos_p < 0.05) ', so more patents go with higher returns also among firms that patent' else ', so the result comes mainly from the step from no patents to some patents'`. Column 5 uses compounded returns. Its High gap is `r pts(m5_high)` points (`r p_txt(m5_p)`)`r if (m5_p >= 0.05) ', smaller than with summed returns and not statistically significant' else ''`.
+
+`r h1_raw_txt` After controls the gap is significant with standard errors clustered by firm (`r p_txt(m3_p)`)`r h1_after_txt`. The direction matches Hirshleifer, Hsu and Li (2013). Section \@ref(further-tests) shows that the gap after controls also depends on 2018 and 2019.
+
+# Further tests
+
+## Citations (H2)
+
+If the importance of patents matters, firms whose patents are cited more often should earn more. From 2013 the High-citation group earns `r pct(cite_high)` on average against `r pct(cite_low)` for the Low-citation group and `r pct(cite_none)` for firms without patents. With value weights the High-citation group earns `r pct(cite_high_vw)` against `r pct(cite_low_vw)` for the Low-citation group`r if (cite_high_vw > cite_low_vw) ', so a few large firms with highly cited patents did well' else ''`.
+
+```{r cite-reg-table, results = 'asis', eval = knitr::is_latex_output()}
+etable(
+  c1, c2,
+  tex = TRUE,
+  dict = dict,
+  digits = 'r3',
+  digits.stats = 'r3',
+  se.below = TRUE,
+  fitstat = ~ n + r2,
+  signif.code = sig_codes,
+  title = 'Citations and 12-month returns, 2013-2019',
+  label = 'tab:cite-reg-table',
+  group = control_rows,
+  notes = 'In column 1 the comparison group is firms with no patents. The controls are those of the main regression (Table \\ref{tab:main-table}, column 3).',
+  tpt = TRUE,
+  placement = 'htbp'
+)
+```
+
+```{r cite-reg-table-html, eval = !knitr::is_latex_output()}
+etable(c1, c2, tex = FALSE, markdown = FALSE, dict = dict, digits = 'r3', digits.stats = 'r3',
+       se.below = TRUE, fitstat = ~ n + r2, signif.code = sig_codes, group = control_rows) %>%
+  html_reg(
+    caption = 'Citations and 12-month returns, 2013-2019',
+    label = 'cite-reg-table',
+    note = 'In column 1 the comparison group is firms with no patents. The controls are those of the main regression (column 3 of the regressions with controls). Standard errors clustered by firm in parentheses. *** p < 0.01, ** p < 0.05, * p < 0.1.'
+  )
+```
+
+`r c1_sentence` After controls the High-citation group earns `r pts(abs(hl_c1$est))` points `r if (hl_c1$est > 0) 'more' else 'less'` than the Low-citation group (`r p_txt(hl_c1$p)`). Column 2 uses only firms with patents. It holds fixed the patents of the year and the patents since 2011, the denominator of citations per patent. The coefficient on citations per patent `r if (c2_cpp_p >= 0.05) 'is not statistically significant' else if (c2_cpp > 0) 'is positive and significant' else 'is negative and significant'` (`r p_txt(c2_cpp_p)`). The number of patents of the year `r if (c2_logpat_p < 0.05) 'remains significant' else 'is not significant'` (`r p_txt(c2_logpat_p)`). `r if (c2_cpp_p < 0.05 & c2_cpp > 0) 'This supports H2.' else 'We find no evidence for H2. Our citation measure has weaknesses (Section \\@ref(conclusion-and-limitations)), so this result does not show that the influence of patents is unimportant.'`
+
+## Risk adjustment
+
+A higher average return is evidence of mispricing only if it is not a reward for risk. Each month from July of year $t+1$ to June of year $t+2$ we hold the stocks of the groups formed at the end of June of year $t+1$. We buy the High stocks and sell the None stocks short. With equal weights every stock counts the same in each month. With value weights each stock counts by its market value at the end of June and these weights stay the same for the 12 months. We regress this monthly return on six risk factors from Fama and French (1993, 2015) and Carhart (1997). Each factor is the return of a well-known investment strategy: the market, small minus large stocks (size), cheap minus expensive stocks (value), recent winners minus recent losers (momentum), profitable minus unprofitable firms (profitability) and low minus high investment (investment). We use five models. The CAPM uses the market alone. The three-factor model adds size and value. The Carhart model adds momentum to the three-factor model. The five-factor model adds profitability and investment to the three-factor model. The last model adds momentum to the five-factor model and so uses all six factors. Each model takes its factors from its own data file (French, 2026). The constant of each regression is called alpha. It is the part of the return that the risk factors do not explain. We focus on the five-factor model because it includes profitability and most High firms make losses.
+
+We hold the High and None stocks from `r first_month` to `r last_month` (`r n_months` months). On average we hold `r num(firms_high)` High stocks and `r num(firms_none)` None stocks each month. Buying the High stocks and selling the None stocks short earns `r pct(mean_spread_ew, 2)` a month when every stock counts equally (equal weights). It earns `r pct(mean_spread_vw, 2)` a month when larger firms count more (value weights).
+
+```{r alpha-labels, include = FALSE}
+factor_labels <- c('Market (MKT-RF)', 'Size (SMB)', 'Value (HML)', 'Momentum (UMD)',
+                   'Profitability (RMW)', 'Investment (CMA)', 'Alpha (constant)')
+```
+
+```{r alpha-ew-table, results = 'asis', eval = knitr::is_latex_output()}
+stargazer(
+  alphas_ew,
+  type = 'latex',
+  header = FALSE,
+  table.placement = 'htbp',
+  label = 'tab:alpha-ew-table',
+  title = 'Risk-adjusted monthly return of buying High-patent stocks and selling no-patent stocks short',
+  column.labels = names(alphas_ew),
+  dep.var.labels.include = FALSE,
+  dep.var.caption = 'Monthly return in percent, High minus None',
+  covariate.labels = factor_labels,
+  omit.stat = c('f', 'ser', 'rsq'),
+  font.size = 'small',
+  add.lines = list(  # value-weighted alphas, in percent
+    c('Alpha, value-weighted', formatC(100 * alpha_vw, format = 'f', digits = 3)),
+    c('p-value, value-weighted', formatC(alpha_vw_p, format = 'f', digits = 3))
+  ),
+  digits = 3,
+  no.space = TRUE,
+  align = TRUE,
+  notes = c('The coefficients are for the equal-weighted portfolio.',
+            'Returns and factors are in percent a month. Alpha is the',
+            'average monthly return that the factors do not explain.',
+            'Columns 4-5 use the size and value factors of the',
+            'five-factor file (French, 2026).'),
+  notes.append = TRUE,
+  notes.align = 'l'
+)
+```
+
+```{r alpha-ew-table-html, eval = !knitr::is_latex_output()}
+# Web version of the stargazer table
+alpha_vars <- c('mktrf', 'smb', 'hml', 'umd', 'rmw', 'cma', '(Intercept)')
+alpha_col <- function(m) {
+  s <- summary(m)$coefficients
+  cells <- unlist(lapply(alpha_vars, function(v) {
+    if (!v %in% rownames(s)) return(c('', ''))
+    stars <- if (s[v, 4] < 0.01) '***' else if (s[v, 4] < 0.05) '**' else if (s[v, 4] < 0.1) '*' else ''
+    c(paste0(formatC(s[v, 1], format = 'f', digits = 3), stars), paste0('(', formatC(s[v, 2], format = 'f', digits = 3), ')'))
+  }))
+  c(cells, num(nobs(m)), formatC(summary(m)$adj.r.squared, format = 'f', digits = 3))
+}
+alpha_body <- rbind(
+  sapply(alphas_ew, alpha_col),
+  formatC(100 * alpha_vw, format = 'f', digits = 3),
+  formatC(alpha_vw_p, format = 'f', digits = 3)
+)
+alpha_html <- data.frame(
+  c(as.vector(rbind(factor_labels, '')), 'Observations', 'Adjusted R2', 'Alpha, value-weighted', 'p-value, value-weighted'),
+  alpha_body,
+  check.names = FALSE
+)
+names(alpha_html) <- c(' ', names(alphas_ew))
+alpha_html %>%
+  kable(format = 'html', row.names = FALSE, label = 'alpha-ew-table',
+        caption = 'Risk-adjusted monthly return of buying High-patent stocks and selling no-patent stocks short',
+        align = c('l', rep('c', length(alphas_ew)))) %>%
+  kable_styling(full_width = FALSE) %>%
+  add_header_above(c(' ' = 1, 'Monthly return in percent, High minus None' = length(alphas_ew))) %>%
+  footnote(general = 'The coefficients are for the equal-weighted portfolio. Returns and factors are in percent a month. Alpha is the average monthly return that the factors do not explain. Columns 4-5 use the size and value factors of the five-factor file (French, 2026). Standard errors in parentheses. *** p < 0.01, ** p < 0.05, * p < 0.1.')
+```
+
+Table \@ref(tab:alpha-ew-table) shows how this return relates to the risk factors. A loading measures how strongly a return moves with a factor. The High-minus-None return moves with the size factor (loading `r num(smb_ew, 2)`) and against the value factor (loading `r num(hml_ew, 2)`). In the five-factor model it also moves against the profitability factor (loading `r num(rmw_ew, 2)`). In other words, High stocks have the return pattern of small, growth and unprofitable stocks. In the Carhart model the return `r if (umd_ew > 0) 'moves with' else 'moves against'` the momentum factor (loading `r num(umd_ew, 2)`). After adjusting for these risks the monthly alpha is `r pct(alpha_ew['FF5'], 2)` in the five-factor model (`r p_txt(alpha_ew_p['FF5'])`) and `r pct(alpha_ew['FF5 + UMD'], 2)` when we add momentum (`r p_txt(alpha_ew_p['FF5 + UMD'])`). The alpha is `r pct(alpha_ew['FF3'], 2)` in the three-factor model and `r pct(alpha_ew['Carhart'], 2)` in the Carhart model (`r p_txt(alpha_ew_p['FF3'])` and `r p_txt(alpha_ew_p['Carhart'])`). With value weights the alphas range from `r pct(min(alpha_vw), 2)` to `r pct(max(alpha_vw), 2)` a month (last two rows of Table \@ref(tab:alpha-ew-table)). They are significant at the 5% level in `r n_vw_sig` of the `r length(alpha_vw_p)` models (p-values from `r num(min(alpha_vw_p), 3)` to `r num(max(alpha_vw_p), 3)`). `r if (n_vw_sig > 0) 'So the return is not only a small-stock effect, although it is less reliable when larger firms count more.' else 'The return depends on small stocks.'`
+
+```{r cumulative-fig, fig.cap = 'Value of one dollar that earns the monthly return of buying High-patent stocks and selling no-patent stocks short, compounded each month, before trading costs. The shaded area covers January 2020 to June 2021, the months compared in the text.'}
+cum_data <-
+  spread_months %>%
+  mutate(
+    `Equal-weighted` = cumprod(1 + spread_ew),
+    `Value-weighted` = cumprod(1 + spread_vw)
+  ) %>%
+  select(ym, `Equal-weighted`, `Value-weighted`) %>%
+  pivot_longer(-ym, names_to = 'weighting', values_to = 'value')
+
+cum_end <- cum_data %>% filter(ym == max(ym))
+
+cum_data %>%
+  ggplot(aes(x = ym, y = value, color = weighting)) +
+  annotate('rect', xmin = as.Date('2020-01-01'), xmax = max(cum_data$ym),
+           ymin = -Inf, ymax = Inf, alpha = 0.15, fill = 'grey50') +
+  geom_hline(yintercept = 1, linetype = 'dashed', color = 'grey50') +
+  annotate('text', x = max(cum_data$ym), y = 1, label = 'Break-even at $1',
+           hjust = 1, vjust = 1.5, size = 3, color = 'grey40') +
+  geom_line(linewidth = 0.7) +
+  geom_point(data = cum_end, size = 2) +
+  geom_text(
+    data = cum_end,
+    aes(label = paste0('$', num(value, 2))),
+    hjust = -0.3, fontface = 'bold', size = 3.5, show.legend = FALSE
+  ) +
+  scale_x_date(date_breaks = '1 year', date_labels = '%Y', expand = expansion(mult = c(0.01, 0.08))) +
+  scale_color_manual(values = c('Equal-weighted' = navy, 'Value-weighted' = dark_red)) +
+  labs(
+    x = NULL,
+    y = 'Value of $1 (buy High, short None)',
+    color = NULL,
+    caption = paste0(first_month, ' to ', last_month, '. ', source_note)
+  ) +
+  theme_report
+```
+
+Figure \@ref(fig:cumulative-fig) shows when the gain was earned. The equal-weighted return averages `r pct(spread_pre2020, 2)` a month before 2020 and `r pct(spread_from2020, 2)` a month in the `r months_from2020` months from January 2020. These months are `r pct(share_months_from2020, 0)` of the sample but add `r pct(share_gain_from2020, 0)` of the sum of all monthly returns. A large part of the gain came in 2020 and 2021, but the return was `r if (spread_pre2020 > 0) 'also positive' else 'not positive'` before 2020. A return that the risk factors do not explain fits the limited attention explanation of Hirshleifer, Hsu and Li (2013). It could also reward a risk that these factors miss. Small stocks are costly to trade and the figure ignores trading costs. This makes the equal-weighted return hard to earn in practice.
+
+## Do patents predict profits?
+
+Hirshleifer, Hsu and Li (2013) test whether innovative efficiency predicts higher future profits. If investors undervalue patents, the profits that patents bring should show up in later earnings and move the price then. We follow this idea. We regress the return on assets (ROA) one year ahead ($t+1$) and two years ahead ($t+2$) on the patent groups of year $t$ because patents may take more than a year to turn into profits. This test measures realised profits. It cannot show profit surprises because we do not observe what investors expected.
+
+We want to compare High-patent firms with firms without patents that are otherwise alike. Exact twins with the same current ROA, size, book-to-market and R&D do not exist because these variables take many different values. Instead, we use a regression with the four variables at the end of fiscal year $t$ as controls. The regression learns from all firms how future ROA changes with each control and removes that part. The patent coefficients then show how future ROA differs between groups for firms with equal values of the controls. This is a statistical adjustment rather than a match of firm pairs. It assumes that future ROA changes with each control along a straight line.
+
+Unlike the return regressions, this test has one effect for each industry in each year (industry-by-year effects), for example one for oil and gas in 2015. Each firm is then compared only with firms of the same industry in the same year. Profits are often hit by shocks that affect one industry in one year, such as a fall in oil prices. Separate year and industry effects would remove only the average shock of all firms in that year and the average level of the industry over all years. Much of such a shock would remain and would be wrongly credited to patents if the industry has few patents. Hirshleifer, Hsu and Li (2013) include industry indicators in each yearly regression of future profits. This has a similar effect. An industry-year with only one firm has no other firm to compare with and drops out. We cluster the standard errors by firm.
+
+```{r roa-table, results = 'asis', eval = knitr::is_latex_output()}
+etable(
+  p1, p2, p3, p4,
+  tex = TRUE,
+  dict = dict,
+  digits = 'r3',
+  digits.stats = 'r3',
+  se.below = TRUE,
+  fitstat = ~ n + r2,
+  signif.code = sig_codes,
+  title = 'Do patents predict profitability (ROA) one and two years ahead?',
+  label = 'tab:roa-table',
+  group = control_rows,
+  notes = 'The dependent variable is ROA from Compustat in year t+1 (columns 1-2) and t+2 (columns 3-4). The controls are ROA, size, book-to-market and R\\&D at the end of fiscal year t. The fixed effects are one for each 2-digit SIC industry in each year. Industry-years with a single firm are dropped. The comparison group is the None group.',
+  tpt = TRUE,
+  placement = 'htbp'
+)
+```
+
+```{r roa-table-html, eval = !knitr::is_latex_output()}
+etable(p1, p2, p3, p4, tex = FALSE, markdown = FALSE, dict = dict, digits = 'r3', digits.stats = 'r3',
+       se.below = TRUE, fitstat = ~ n + r2, signif.code = sig_codes, group = control_rows) %>%
+  html_reg(
+    caption = 'Do patents predict profitability (ROA) one and two years ahead?',
+    label = 'roa-table',
+    note = 'The dependent variable is ROA from Compustat in year t+1 (columns 1-2) and t+2 (columns 3-4). The controls are ROA, size, book-to-market and R&D at the end of fiscal year t. The fixed effects are one for each 2-digit SIC industry in each year. Industry-years with a single firm are dropped. The comparison group is the None group. Standard errors clustered by firm in parentheses. *** p < 0.01, ** p < 0.05, * p < 0.1.'
+  )
+```
+
+Table \@ref(tab:roa-table) shows the results. The High-minus-None comparison relies on industry-years that contain both High firms and firms without patents. Among the firm-years of column 1, `r pct(share_high_comparable, 0)` of High firm-years are in such an industry-year. So `r if (share_high_comparable > 0.995) 'all' else if (share_high_comparable >= 0.9) 'almost all' else 'not all'` High firms enter the comparison. The `r num(n_cells)` industry-years of column 1 have `r num(nobs(p1) / n_cells)` firm-years each on average. One year ahead the ROA of High-patent firms is `r pts(abs(p1_high))` points `r if (p1_high < 0) 'lower' else 'higher'` than that of similar firms without patents (`r p_txt(p1_high_p)`, column 1). Two years ahead it is `r pts(abs(p3_high))` points `r if (p3_high < 0) 'lower' else 'higher'` (`r p_txt(p3_high_p)`, column 3). `r if (roa2_last_year == max(profit_data$cyear)) 'The two-year test covers every year because our Compustat download runs to fiscal 2021.' else paste0('The two-year test covers ', min(profit_data$cyear), '-', roa2_last_year, ' because it needs Compustat data two years after year t.')` Firms that stop reporting have no future ROA and drop out of this test, so it describes the firms that survive.
+
+In columns 2 and 4 the log number of patents `r p2_txt` ROA one year ahead (`r p_txt(p2_p)`) and `r p4_txt` ROA two years ahead (`r p_txt(p4_p)`). `r roa_groups_txt` ROA is measured after R&D expense. So firms that raise their research spending report lower ROA even if their research pays off later. The control for current R&D removes only part of this effect. Hirshleifer, Hsu and Li (2013) find that patents per dollar of R&D predict higher profits. `r if (p1_high < 0 & p3_high < 0) 'Our High group does not. This gives no support to the idea that the higher returns come from patent profits that investors underestimated. It does not rule this idea out because a firm can earn less than similar firms and still earn more than investors expected.' else 'Our results point in the same direction.'`
+
+## Do patents help predict returns?
+
+If patents predict returns, they should also help predict which stocks earn a positive market-adjusted return in later years. This checks H1 on years the model has not seen. It does not separate mispricing from risk because a reward for risk would also make patents useful for prediction. We fit a logistic regression on 2011-2016 (`r num(n_ml_train)` firm-years) to predict whether a stock earns a positive 12-month market-adjusted return (CAR above zero). A logistic regression estimates the probability of a yes-or-no outcome. We fit one model with and one model without patent variables and test both on 2017-2019 (`r num(n_ml_test)` firm-years). The last training window ends in June 2018, before the first test window starts. We measure how well each model ranks stocks with the area under the ROC curve (AUC). The AUC is the probability that the model ranks a randomly chosen stock with a positive CAR above one with a negative CAR. An AUC of 0.5 is no better than a coin flip and an AUC of 1 is a perfect ranking.
+
+In the test years `r pct(beat_rate_test, 0)` of firm-years have a positive market-adjusted return. With the controls only the AUC is `r num(auc_base_train, 3)` in the training years and `r num(auc_base, 3)` in the test years. Adding the patent variables changes these to `r num(auc_patents_train, 3)` and `r num(auc_patents, 3)`. According to the test of DeLong, DeLong and Clarke-Pearson (1988) for comparing two AUCs the difference in the test years is `r if (auc_p < 0.05) 'statistically significant' else 'not statistically significant'` (`r p_txt(auc_p)`). This test treats every firm-year as independent. Firms in the same year share market conditions, so the p-value overstates the precision. Two of the three test years (2018 and 2019) have the return windows that cover 2020 and 2021. Both models are `r if (max(auc_base, auc_patents) < 0.6) 'close to the 0.5 of a coin flip' else 'clearly better than a coin flip'`. Patent information gives at most a small improvement in ranking stocks.
+
+## Robustness
+
+Table \@ref(tab:robust-table) repeats the main regression with one choice changed at a time. The gap is positive in `r if (n_pos == nrow(robust_alt)) paste('all', n_pos) else paste(n_pos, 'of the', nrow(robust_alt))` other versions and significant at the 5% level in `r n_sig`. With extreme returns capped it is `r rb_txt('capped')`. Without very cheap and very small stocks it is `r rb_txt('no_small')`. With one effect for each industry in each year it is `r rb_txt('ind_year')` and with finer 3-digit industries it is `r rb_txt('sic3')`. When we run the regression separately in each year and treat each year as one observation the gap averages `r rb_txt('yearly')` and is positive in `r yearly_pos` of the `r nrow(yearly_regs)` years. This version allows for the returns of different firms in the same year being related. With groups based on the WRDS link alone, without our owner rules, `r num(n_group_changed)` firm-years (`r pct(share_group_changed)`) change group and the gap is `r rb_txt('wrds_only')`. `r if (abs(rbk('wrds_only') - rbk('main')) < 0.01 & rbk_p('wrds_only') < 0.05) 'The owner rules matter for counting the patents of large firms but the main result does not depend on them.' else ''`
+
+```{r robust-table}
+robust %>%
+  select(-key) %>%
+  mutate(high_minus_none = high_minus_none * 100, std_error = std_error * 100) %>%
+  kable(
+    col.names = c('Version', 'Gap (points)', 'Std. error', 'p-value', 'Firm-years'),
+    digits = c(0, 1, 1, 3, 0),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'Robustness checks of the return gap between High and None after controls, in percentage points'
+  ) %>%
+  kable_styling(position = 'center', latex_options = c('hold_position', 'scale_down'))
+```
+
+
+```{r bootstrap-fig, fig.cap = 'Bootstrap distribution of the raw High-minus-None gap, 500 random draws of whole firms. The plain OLS interval treats every firm-year as independent. The bootstrap interval allows for the same firm appearing in several years.'}
+boot_lines <-
+  tibble(
+    line = c('Our estimate', rep('Plain OLS 95% interval', 2), rep('Bootstrap 95% interval', 2)),
+    value = c(raw_gap, ols_ci, boot_ci)
+  ) %>%
+  mutate(line = factor(line, levels = c('Our estimate', 'Plain OLS 95% interval', 'Bootstrap 95% interval')))
+
+tibble(gap = boot_gap) %>%
+  ggplot(aes(x = gap)) +
+  geom_histogram(
+    binwidth = 0.004,
+    center = raw_gap,
+    fill = 'grey65',
+    color = 'white',
+    linewidth = 0.3
+  ) +
+  geom_vline(
+    data = boot_lines,
+    aes(xintercept = value, color = line, linetype = line),
+    linewidth = 0.9
+  ) +
+  scale_color_manual(values = c('Our estimate' = 'blue', 'Plain OLS 95% interval' = 'black',
+                                'Bootstrap 95% interval' = 'red')) +
+  scale_linetype_manual(values = c('Our estimate' = 'solid', 'Plain OLS 95% interval' = 'dotted',
+                                   'Bootstrap 95% interval' = 'dashed')) +
+  scale_x_continuous(labels = percent) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +  # bars start on the axis
+  labs(
+    x = 'High minus None, mean 12-month market-adjusted return',
+    y = 'Number of bootstrap draws',
+    color = NULL,
+    linetype = NULL,
+    caption = source_note
+  ) +
+  theme_report
+```
+
+With compounded returns the gap is `r rb_txt('bhar')`. Without 2018 and 2019 it is `r rb_txt('no_covid')`. Leaving out these two years removes the returns from July 2019 to June 2021. This includes months before the pandemic, so the drop shows how much the result depends on these windows rather than proving that COVID caused the gap. As a check of stability the gap is `r rb_txt('early')` in 2011-2014 and `r rb_txt('late')` in 2015-2019. `r if (later_only) 'So after controls the gap comes mainly from the later years.' else ''`
+
+Finally, we bootstrap the raw gap. We draw whole firms at random with replacement 500 times and recompute the gap each time. This gives a 95% interval for the raw gap from `r pts(boot_ci[1])` to `r pts(boot_ci[2])` points. The gap is above zero in `r pct(boot_share_pos, 0)` of the draws (Figure \@ref(fig:bootstrap-fig)). This interval is wider than the plain OLS interval (`r pts(ols_ci[1])` to `r pts(ols_ci[2])` points) because the same firms appear in several years. Every draw keeps the same nine years. So the gap is not an accident of which firms happen to be in the sample. The bootstrap does not show that the gap would appear in other market periods. The yearly tests above address that question.
+
+# How we used R
+
+All data work and analysis is done in R inside this R Markdown file. The file reads the data from files saved in the `Data` folder.
+
+1. **Downloading from WRDS.** We connect to WRDS with the `DBI` and `RPostgres` packages and write the queries with `dbplyr`. Filtering, joining and counting then run on the WRDS server and only the results are downloaded. For example, the citation counts are computed on the server from tens of millions of citation records. Each download is saved as an `.rds` file in `Data`. The download chunks are set to `eval = FALSE` so the report knits without a WRDS login and no password is stored in the file. To rebuild `Data` with a WRDS account, run the chunks from `connect` to `disconnect` in order and then knit.
+2. **Cleaning and merging.** We use the tidyverse with the `%>%` pipe and grouping within each operation (`.by =`). Range joins with `join_by()` add up the patents of each firm up to year $t$ and find the CRSP share code that is valid at the formation date. `cross_join` builds the 12 months of every return window. Regular expressions (text patterns) find the patent-holding subsidiaries and a `for` loop applies the correction rules in order.
+3. **Guarding against silent errors.** After each important merge `stopifnot` checks that there is one row per patent-company pair, per firm-year and per stock-month. It also checks that joins add no rows. We count the firm-years kept at every filter (Table \@ref(tab:attrition-table)). We compute the main gap twice: once with `dplyr` and once with base R (`tapply`). We also check our numbers against outside sources (Section \@ref(data-checks)).
+4. **Analysis.** We build regression formulas as text and pass them to `as.formula`. `lm` and `linearHypothesis` estimate the group means and test the gap. `vcovCL` from the `sandwich` package (Zeileis, Köll and Graham, 2020) clusters the standard errors of this `lm` by firm. `fixest` (Bergé, 2018) runs the regressions with year and industry effects and standard errors clustered by firm. `t.test` tests the yearly gaps. We also run the main regression once for each year with `nest` and `map` and test the average of the nine High coefficients with `t.test`. `fct_relevel` changes the comparison group to compare High with Low firms. A bootstrap built with `sample()` gives a confidence interval for the raw gap. The same firm appears in several years so we resample whole firms rather than single rows. Figure \@ref(fig:bootstrap-fig) shows that this gives a wider interval than plain OLS.
+5. **Prediction.** `glm(..., family = binomial())` fits the logistic regressions and `pROC` (Robin et al., 2011) computes the ROC curves and AUC. We split the data by time rather than at random. The model is always tested on years after the years it was fitted on. We also fix the direction of the ROC curve in advance. Otherwise `pROC` would choose the direction that gives the higher AUC on the test data.
+6. **Output.** We make tables with `kable` and `kableExtra` and regression tables with `stargazer`. For the `fixest` regressions we use `etable` because `stargazer` cannot read `fixest` models. We make graphs with `ggplot2`. Each graph has one purpose that a table could not serve as well. Each graph also has labelled axes and a source note. Every result in the text is computed by inline R code so the text updates when the data change. Only the outside figures from IFI Claims and Apple's annual report are typed in.
+
+**Why `fixest` instead of `lm`.** `fixest` gives the same coefficients as `lm` with indicator variables (dummies) for each year and industry. However, its standard errors allow the returns of a firm to be related across years. This makes `r n_se_larger` of the `r nrow(se_compare)` standard errors of the main regression larger. Plain `lm` would make our estimates look more precise than they are. Appendix \@ref(plain-lm) compares the two in detail.
+
+# Conclusion and limitations
+
+We asked whether firms with more patents or more influential patents earn higher future stock returns and whether the market misprices innovation. Firms with the most patents per dollar of assets in 2011 to 2019 earned higher summed market-adjusted returns from July 2012 to June 2021 than firms without patent grants in the year. The gap is `r pts(raw_gap)` percentage points before controls and `r pts(m3_high)` points after controls (`r p_txt(m3_p)`). The number of patents also goes with higher returns. `r h1_raw_txt` After controls the gap is significant with standard errors clustered by firm`r h1_after_txt`. `r if (c2_cpp_p < 0.05 & c2_cpp > 0) 'Citations per patent add to the number of patents. This supports H2.' else 'We find no evidence for H2 because citations per patent add little to the number of patents.'` The evidence for H3 is mixed. The monthly five-factor alpha is `r pct(alpha_ew['FF5'], 2)` when every stock counts equally (`r p_txt(alpha_ew_p['FF5'])`). However, after controls the gap is positive in `r yearly_pos` of `r nrow(yearly_regs)` years`r if (later_only) ', comes mainly from 2015-2019' else ''` and falls to `r pts(rb_no_covid)` points`r sig_note(rb_no_covid_p)` without the windows of 2019 to 2021. `r if (p1_high < 0 & p3_high < 0) 'High-patent firms report lower ROA than similar firms in the following two years. ROA is measured after R&D expense and this may partly reflect higher research spending. The profit test gives no support for mispricing.' else 'High-patent firms do not report clearly higher ROA than similar firms, so the profit test gives little support for mispricing.'` `r if (auc_patents > auc_base) paste0('Patent data improve the ranking of stocks in later years only slightly (AUC from ', num(auc_base, 3), ' to ', num(auc_patents, 3), ').') else 'Patent data do not improve the ranking of stocks in later years.'` The raw gap still existed in a sample that starts after the effect was known to researchers. Overall, firms with many patents earned higher returns but we cannot tell whether this reflects mispricing or a risk that the standard factors miss.
+
+Our study has several limitations.
+
+- **A short sample.** Nine years give only nine yearly comparisons. Two of them have return windows that include the unusual market of 2020 and 2021. Clustering by firm does not allow for related returns across firms in the same year. Our yearly tests do but they rest on only nine observations.
+- **Our measure favours small firms.** Patents per dollar of assets puts many small firms in the High group. This makes patents hard to separate from size. The plain number of patents in column 4 of Table \@ref(tab:main-table) does not favour small firms. We did not build the efficiency measure of Hirshleifer, Hsu and Li (2013), patents per dollar of R&D capital.
+- **A lasting signal.** `r pct(stay_high, 0)` of High firm-years belong to firms that were also High in the previous year. `r if (stay_high > 0.5) 'So the patent signal is partly a lasting trait of the firm rather than news. A lasting trait fits a reward for risk as well as slow pricing.' else 'So the High group changes a lot from year to year.'`
+- **A rough citation measure.** Our citation data start in 2011, so citations per patent leaves out the patents a firm received before 2011. Older patents receive most citations, so the measure is weakest in the early years. It also mixes patents of different ages. We identify the owner of a citing patent with the WRDS link only. A citation between two units of the same parent can then count as an outside citation when WRDS does not link the citing unit.
+- **Imperfect links.** Our `r n_rules` owner rules fix the largest gaps between patents and companies. Smaller patent-holding subsidiaries may remain unlinked. Each rule gives all patents of an owner to one parent, so we left out owners whose parent changed during the sample. The None group means no observed patent grants rather than no innovation.
+- **Slow drift, not the reaction to a grant.** Our window starts at least six months after the patents are granted. It tests whether prices adjust slowly. It does not show how prices react when a patent is granted. Kogan et al. (2017) study that reaction with daily returns.
+- **No direct test of investor attention.** We do not observe analyst coverage or what investors expected. Tests with analyst coverage or earnings surprises would separate mispricing from risk better.
+- **Association, not cause.** We show which firms earned higher returns. We do not show that patents caused these returns.
+
+A longer sample, the patent values of Kogan et al. (2017) and the efficiency measure of Hirshleifer, Hsu and Li (2013) would be natural next steps.
+
+```{=latex}
+\clearpage
+```
+
+# References {-}
+
+```{=latex}
+\begingroup
+\setlength{\parindent}{0pt}
+\everypar{\hangindent=0.3in\hangafter=1}
+```
+
+Apple Inc. (2019) *Form 10-K for the fiscal year ended September 28, 2019*. Filed with the U.S. Securities and Exchange Commission on 31 October 2019. Available at: <https://www.sec.gov/Archives/edgar/data/320193/000032019319000119/a10-k20199282019.htm> (Accessed: November 2026).
+
+Barber, B.M. and Lyon, J.D. (1997) 'Detecting long-run abnormal stock returns: The empirical power and specification of test statistics', *Journal of Financial Economics*, 43(3), pp. 341--372.
+
+Bergé, L. (2018) *Efficient estimation of maximum likelihood models with multiple fixed-effects: The R package FENmlm*. CREA Discussion Paper 13. Luxembourg: University of Luxembourg.
+
+Carhart, M.M. (1997) 'On persistence in mutual fund performance', *Journal of Finance*, 52(1), pp. 57--82.
+
+Center for Research in Security Prices (2026) *CRSP US Stock Database*. Accessed via Wharton Research Data Services, November 2026.
+
+Chan, L.K.C., Lakonishok, J. and Sougiannis, T. (2001) 'The stock market valuation of research and development expenditures', *Journal of Finance*, 56(6), pp. 2431--2456.
+
+Cohen, L., Diether, K. and Malloy, C. (2013) 'Misvaluing innovation', *Review of Financial Studies*, 26(3), pp. 635--666.
+
+DeLong, E.R., DeLong, D.M. and Clarke-Pearson, D.L. (1988) 'Comparing the areas under two or more correlated receiver operating characteristic curves: A nonparametric approach', *Biometrics*, 44(3), pp. 837--845.
+
+Fama, E.F. and French, K.R. (1993) 'Common risk factors in the returns on stocks and bonds', *Journal of Financial Economics*, 33(1), pp. 3--56.
+
+Fama, E.F. and French, K.R. (2015) 'A five-factor asset pricing model', *Journal of Financial Economics*, 116(1), pp. 1--22.
+
+Fama, E.F. and MacBeth, J.D. (1973) 'Risk, return, and equilibrium: Empirical tests', *Journal of Political Economy*, 81(3), pp. 607--636.
+
+French, K.R. (2026) *Fama-French factors*. Accessed via Wharton Research Data Services, November 2026.
+
+Hall, B.H., Jaffe, A. and Trajtenberg, M. (2005) 'Market value and patent citations', *RAND Journal of Economics*, 36(1), pp. 16--38.
+
+Hirshleifer, D., Hsu, P.-H. and Li, D. (2013) 'Innovative efficiency and stock returns', *Journal of Financial Economics*, 107(3), pp. 632--654.
+
+IFI Claims Patent Services (2020) *2019 Top 50*. Available at: <https://www.ificlaims.com/rankings/top-50-2019/> (Accessed: November 2026).
+
+Kogan, L., Papanikolaou, D., Seru, A. and Stoffman, N. (2017) 'Technological innovation, resource allocation, and growth', *Quarterly Journal of Economics*, 132(2), pp. 665--712.
+
+Koh, P.-S. and Reeb, D.M. (2015) 'Missing R&D', *Journal of Accounting and Economics*, 60(1), pp. 73--94.
+
+Lerner, J. and Seru, A. (2022) 'The use and misuse of patent data: Issues for finance and beyond', *Review of Financial Studies*, 35(6), pp. 2667--2704.
+
+McLean, R.D. and Pontiff, J. (2016) 'Does academic research destroy stock return predictability?', *Journal of Finance*, 71(1), pp. 5--32.
+
+Petersen, M.A. (2009) 'Estimating standard errors in finance panel data sets: Comparing approaches', *Review of Financial Studies*, 22(1), pp. 435--480.
+
+Robin, X., Turck, N., Hainard, A., Tiberti, N., Lisacek, F., Sanchez, J.-C. and Müller, M. (2011) 'pROC: An open-source package for R and S+ to analyze and compare ROC curves', *BMC Bioinformatics*, 12, article 77.
+
+S&P Global Market Intelligence (2026) *Compustat North America, Fundamentals Annual*. Accessed via Wharton Research Data Services, November 2026.
+
+Shumway, T. (1997) 'The delisting bias in CRSP data', *Journal of Finance*, 52(1), pp. 327--340.
+
+Sloan, R.G. (1996) 'Do stock prices fully reflect information in accruals and cash flows about future earnings?', *The Accounting Review*, 71(3), pp. 289--315.
+
+U.S. Securities and Exchange Commission (2026) *Form 10-K*. SEC Fast Answers. Available at: <https://www.sec.gov/fast-answers/answers-form10khtm.html> (Accessed: November 2026).
+
+Wharton Research Data Services (2026) *WRDS US Patents*. Accessed November 2026.
+
+Zeileis, A., Köll, S. and Graham, N. (2020) 'Various versatile variances: An object-oriented implementation of clustered covariances in R', *Journal of Statistical Software*, 95(1), pp. 1--36.
+
+```{=latex}
+\endgroup
+\clearpage
+```
+
+# (APPENDIX) Appendix {-}
+
+# Owner corrections
+
+Table \@ref(tab:owners-table) shows the 15 largest names from the owner search in Section \@ref(linking-patents-to-companies). Most are subsidiaries of US-listed companies (for example Microsoft Technology Licensing). We wrote no rule for three kinds of owner: universities such as MIT, US units of foreign or privately held companies such as Futurewei (owned by Huawei) and owners whose parent changed through a merger, sale or spin-off between 2010 and 2021. One rule gives all patents of an owner to one parent so it cannot follow such a change. For example Pioneer Hi-Bred belonged to DuPont until 2017, then to DowDuPont and from 2019 to Corteva. We also added a rule for Hewlett Packard Enterprise because it split from Hewlett-Packard in 2015. It is not in the search list and moves only `r num(hpe_moved)` patents. Table \@ref(tab:corrections-table) lists all rules and how many patents each rule moves.
+
+```{r owners-table}
+missing_owners %>%
+  filter(problem %in% c('no gvkey link', 'gvkey not in Compustat'), !is.na(owner_name)) %>%
+  slice_max(n, n = 15, with_ties = FALSE) %>%
+  mutate(problem = if_else(problem == 'no gvkey link', 'Not linked', 'Linked outside our Compustat data')) %>%
+  select(owner_name, n, problem) %>%
+  kable(
+    col.names = c('Owner name in WRDS US Patents', 'Patents', 'Problem'),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'US-company owner names with the most patents that WRDS does not link to a company in our Compustat data'
+  ) %>%
+  kable_styling(position = 'center', latex_options = c('hold_position', 'scale_down'), font_size = tab_font)
+```
+
+```{r corrections-table}
+correction_log %>%
+  arrange(desc(patents_added)) %>%
+  mutate(pattern = str_trim(str_remove(pattern, '^\\^'))) %>%
+  kable(
+    col.names = c('Owner name starts with', 'Parent company in Compustat', 'Patents moved'),
+    booktabs = TRUE,
+    linesep = '',
+    format.args = list(big.mark = ','),
+    format = tab_format,
+    caption = 'Owner-name rules that give patent-holding subsidiaries to their parent company'
+  ) %>%
+  kable_styling(position = 'center', latex_options = c('hold_position', 'scale_down'), font_size = tab_font)
+```
+
+# Plain lm and fixest {#plain-lm}
+
+We re-run the main regression (column 3 of Table \@ref(tab:main-table)) with `lm` and dummies for each year and industry on the same firm-years. The coefficients match those of `fixest`. The largest difference is `r formatC(max_coef_diff, format = 'e', digits = 1)`. This is a rounding error. Plain `lm` treats every firm-year as independent. `fixest` clusters the standard errors by firm and so allows the returns of a firm to be related across years. Table \@ref(tab:se-table) shows that `r n_se_larger` of the `r nrow(se_compare)` standard errors are larger with clustering. For R&D to assets the standard error rises from `r num(se_rd_plain, 3)` to `r num(se_rd_cluster, 3)`. The same clustering can be added to an `lm` with `vcovCL`, as we do for the group means in Section \@ref(returns-by-patent-group). `fixest` does both steps at once and handles the year and industry effects without a dummy column for every year and industry.
+
+```{r se-table}
+se_compare %>%
+  mutate(term = labels_plain[term]) %>%
+  kable(
+    col.names = c('Variable', 'Coefficient', 'Plain lm', 'Clustered by firm (fixest)'),
+    digits = 3,
+    booktabs = TRUE,
+    linesep = '',
+    format = tab_format,
+    caption = 'Standard errors of the main regression (column 3 of the regressions with controls) from plain lm and from fixest clustered by firm'
+  ) %>%
+  add_header_above(c(' ' = 2, 'Standard error' = 2)) %>%
+  kable_styling(position = 'center', latex_options = 'hold_position')
+```

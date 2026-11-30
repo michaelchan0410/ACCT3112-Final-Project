@@ -1,0 +1,235 @@
+---
+title: "Corporate Innovation and Stock Returns"
+author: "Chan Sze Chun, Yip Tin Heng Kent and Zhumabayeva Aisha"
+date: "ACCT 3112 Final Project, Group 4 | HKU Business School | 1 December 2026"
+output: pdf_document
+geometry: "paperwidth=46.8in,paperheight=33.1in,margin=0.9in"
+pagestyle: empty
+subparagraph: yes
+header-includes:
+  - |
+    ```{=latex}
+    % A0 landscape poster: packages, colours and font sizes
+    \usepackage{graphicx}
+    \usepackage{float}
+    \usepackage{booktabs}
+    \usepackage{multicol}
+    \usepackage{titlesec}
+    \usepackage{caption}
+    \usepackage{enumitem}
+    \usepackage{anyfontsize}
+    \usepackage{xcolor}
+    \definecolor{navy}{HTML}{1F2A5A}
+    \definecolor{darkgrey}{HTML}{555555}
+    \renewcommand{\familydefault}{\sfdefault}
+    \renewcommand{\normalsize}{\fontsize{33}{42}\selectfont}
+    \renewcommand{\small}{\fontsize{28}{35}\selectfont}
+    \renewcommand{\footnotesize}{\fontsize{21}{26}\selectfont}
+    \AtBeginDocument{\normalsize}
+    \setlength{\parskip}{0.5em}
+    \setlength{\columnsep}{1.1in}
+    \setlist{leftmargin=1.1em, itemsep=0.35em, topsep=0.2em}
+    \pagestyle{empty}
+    % section headings: navy text with a line underneath
+    \titleformat{\section}{\color{navy}\bfseries\fontsize{46}{55}\selectfont}{}{0pt}{}[{\color{navy}\titlerule[3pt]}]
+    \titlespacing*{\section}{0pt}{1em}{0.5em}
+    % figure and table captions
+    \DeclareCaptionFont{poster}{\fontsize{27}{34}\selectfont}
+    \captionsetup{font=poster, labelfont=bf, justification=raggedright, singlelinecheck=false, skip=10pt}
+    % title at the top of the poster
+    \makeatletter
+    \renewcommand{\maketitle}{%
+      \begin{center}
+        {\color{navy}\fontsize{100}{116}\selectfont\bfseries\@title\par}
+        \vspace{0.2in}
+        {\fontsize{46}{56}\selectfont\@author\par}
+        \vspace{0.15in}
+        {\color{darkgrey}\fontsize{34}{42}\selectfont\@date\par}
+      \end{center}
+      {\color{navy}\rule{\textwidth}{6pt}}\par\vspace{0.2in}}
+    \makeatother
+    % three columns for the body and for the references
+    \newcommand{\opencolumns}{\begin{multicols}{3}}
+    \newcommand{\closecolumns}{\end{multicols}}
+    \newcommand{\openreferences}{\begin{multicols}{3}\footnotesize\raggedright\setlength{\parskip}{0.3em}\interlinepenalty=10000\everypar{\hangindent=1em\hangafter=1}}
+    \newcommand{\closereferences}{\end{multicols}}
+    ```
+---
+
+```{r setup, include = FALSE}
+# Run the report's R code from report.Rmd via purl so the numbers match the report
+report_code <- tempfile(fileext = '.R')
+xfun::Rscript_call(knitr::purl, list(input = 'report.Rmd', output = report_code, quiet = TRUE))
+invisible(capture.output(source(report_code, local = knitr::knit_global())))
+
+# Poster settings (after the report code which sets its own)
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.pos = 'H',
+  fig.width = 10,
+  fig.height = 4.6,
+  out.width = '100%'
+)
+
+# Non-breaking space keeps 'p = 0.024' on one line
+p_nb <- function(p) gsub(' ', '\u00a0', p_txt(p), fixed = TRUE)
+
+theme_poster <-
+  theme_classic(base_size = 24) +
+  theme(
+    axis.text = element_text(color = 'black', size = rel(0.95)),
+    legend.position = 'top',
+    legend.text = element_text(size = rel(0.95))
+  )
+```
+
+\opencolumns
+
+# Research question
+
+- Do US companies with more patents earn higher stock returns in the following year?
+- If they do, does the stock market misprice innovation or are these firms simply riskier?
+- Hirshleifer, Hsu and Li (2013) and Cohen, Diether and Malloy (2013) find that investors undervalue innovative firms.
+
+# Data
+
+- Patents granted 2011-2019 (WRDS US Patents), annual reports (Compustat) and stock returns from July 2012 to June 2021 (CRSP)
+- `r num(n_fy)` firm-years from `r num(n_firms)` US companies
+- Many patents sit in subsidiaries that WRDS does not link to their parent company. Our `r n_rules` owner-name rules move `r num(n_moved)` patents to the parent. Microsoft's 2019 count rises from `r num(msft_before)` to `r num(msft_after)` (official count `r num(ifi_msft)`).
+
+# Method
+
+- **Groups.** Firms with no patents in the previous calendar year form the None group at the end of each June. The other firms are split into three equal groups (Low, Mid and High) by patents per USD 1 billion of assets.
+- **Return.** Monthly stock return minus the market return, added up over the next 12 months (July to June) as in Hirshleifer, Hsu and Li (2013). The patents and annual reports of the previous year are public by then.
+- **Similar firms.** Regressions with size, book-to-market (accounting value / market value), R&D, accruals, profitability and past returns, plus year and industry effects. Standard errors are clustered by firm.
+- **Risk.** Alpha is the monthly High-minus-None return that the five risk factors of Fama and French (2015) do not explain. Equal weights count every stock the same. Value weights count larger firms more.
+
+# How we used R
+
+- `dbplyr` runs our queries on the WRDS server.
+- `dplyr` merges the data and `stopifnot` checks that no join creates duplicate rows.
+- `fixest` runs the regressions and `ggplot2` draws the graphs.
+- This poster runs the R code of our report, so its numbers match the report.
+
+\columnbreak
+
+# Result 1: High-patent firms earned more
+
+```{r poster-means, fig.cap = 'Mean 12-month return minus the market return by patent group, return years 2012-13 to 2020-21. The lines show 95\\% confidence intervals with standard errors clustered by firm. n is the number of firm-years.'}
+group_ci <-
+  tibble(
+    pat_group = factor(levels(analysis$pat_group), levels = levels(analysis$pat_group)),
+    mean = unname(coef(reg_ps9)),
+    se = unname(se_means[paste0('pat_group', levels(analysis$pat_group))]),  # clustered by firm
+    firm_years = as.vector(table(analysis$pat_group))
+  ) %>%
+  mutate(
+    label_y = if_else(mean >= 0, mean + 1.96 * se, mean - 1.96 * se),
+    label_vjust = if_else(mean >= 0, -0.5, 1.5),
+    axis_label = paste0(pat_group, '\nn = ', num(firm_years))
+  )
+stopifnot(isTRUE(all.equal(group_ci$mean[4] - group_ci$mean[1], raw_gap)))
+
+group_ci %>%
+  ggplot(aes(x = pat_group, y = mean)) +
+  geom_col(fill = navy, width = 0.6) +
+  geom_errorbar(aes(ymin = mean - 1.96 * se, ymax = mean + 1.96 * se), width = 0.15, linewidth = 0.8) +
+  geom_hline(yintercept = 0) +
+  geom_text(aes(y = label_y, label = pct(mean), vjust = label_vjust), size = 7.5) +
+  scale_x_discrete(labels = group_ci$axis_label) +
+  scale_y_continuous(labels = percent, expand = expansion(mult = 0.2)) +
+  labs(x = NULL, y = '12-month return\nminus market') +
+  theme_poster
+```
+
+Returns rise with patents. High-patent firms beat firms without patents by **`r pts(raw_gap)` percentage points** a year (`r p_nb(ps9_p)`). We call this difference the return gap.
+
+# Result 2: Most of the gap remains for similar firms
+
+```{r results-table}
+tibble(
+  test = c('Raw gap', 'Similar firms', 'Similar firms, 9 yearly regressions', 'Similar firms, compounded returns',
+           'Similar firms, without 2019-21', 'Risk-adjusted, equal weights', 'Risk-adjusted, value weights'),
+  estimate = c(paste(pts(raw_gap), 'points'), paste(pts(m3_high), 'points'), paste(pts(rbk('yearly')), 'points'),
+               paste(pts(m5_high), 'points'), paste(pts(rb_no_covid), 'points'),
+               paste(pct(alpha_ew['FF5'], 2), 'a month'), paste(pct(alpha_vw['FF5'], 2), 'a month')),
+  p_value = p_fmt(c(ps9_p, m3_p, rbk_p('yearly'), m5_p, rb_no_covid_p, alpha_ew_p['FF5'], alpha_vw_p['FF5']))
+) %>%
+  kable(
+    format = 'latex',
+    booktabs = TRUE,
+    linesep = '',
+    align = c('l', 'r', 'r'),
+    col.names = c('Test', 'High minus None', 'p-value'),
+    caption = 'Return gap between High-patent firms and firms without patents'
+  ) %>%
+  kable_styling(latex_options = 'HOLD_position')
+```
+
+The median High firm is small, spends `r pct(rdat_high)` of its assets on R&D and makes a loss. These traits also predict returns. Among firms with similar traits the return gap is still `r pts(m3_high)` points.
+
+\columnbreak
+
+# Result 3: Much of the gap came in 2019-21
+
+```{r poster-years, fig.cap = 'Return gap between High-patent firms and firms without patents in each return year (July to June). The shaded years contain the 2020 crash and rebound.'}
+yearly_gap %>%
+  select(cyear, `Equal weights` = gap_ew, `Value weights` = gap_vw) %>%
+  pivot_longer(-cyear, names_to = 'weighting', values_to = 'gap') %>%
+  ggplot(aes(x = cyear, y = gap, fill = weighting)) +
+  annotate('rect', xmin = 2017.5, xmax = 2019.5, ymin = -Inf, ymax = Inf, alpha = 0.15, fill = 'grey50') +
+  geom_col(position = 'dodge', width = 0.7) +
+  geom_hline(yintercept = 0) +
+  scale_x_continuous(breaks = 2011:2019, labels = paste0(2012:2020, '-', 13:21), guide = guide_axis(n.dodge = 2)) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c('Equal weights' = navy, 'Value weights' = pink)) +
+  labs(x = 'Return year (July to June)', y = 'High minus None', fill = NULL) +
+  theme_poster
+```
+
+The gap is positive in `r pos_ew` of `r n_years` years. The 2020 rebound favoured small growth and technology stocks. Without the two shaded years the gap between similar firms falls from `r pts(m3_high)` to `r pts(rb_no_covid)` points (`r p_nb(rb_no_covid_p)`).
+
+# Further tests
+
+- **Citations.** No evidence that firms with more-cited patents earn more.
+- **Profits.** `r if (p1_high < 0 & p3_high < 0) paste0('One and two years later High firms report a return on assets ', pts(-p1_high), ' and ', pts(-p3_high), ' points lower than similar firms.') else 'High firms do not report a clearly higher return on assets than similar firms one and two years later.'` This is after R&D expense.
+- **Prediction.** Patents barely help predict which stocks will beat the market. The AUC rises only from `r num(auc_base, 3)` to `r num(auc_patents, 3)` (0.5 is a coin flip).
+
+# Conclusion
+
+- High-patent firms earned higher returns, also against similar firms.
+- Part of the gap survives risk adjustment. It is not significant with yearly regressions, compounded returns or without 2019-21. `r if (p1_high < 0 & p3_high < 0) 'High firms report lower later profits.' else 'High firms do not report higher later profits.'`
+- Mispricing evidence is mixed. The returns may reward a risk that standard factors miss.
+- **Limitations.** Nine years is a short sample and we show association rather than cause.
+
+\closecolumns
+
+```{=latex}
+\vfill
+\noindent{\color{navy}\rule{\textwidth}{3pt}}
+\vspace{0.1in}
+```
+
+\openreferences
+
+**References**
+
+Center for Research in Security Prices (2026) *CRSP US Stock Database*. Accessed via Wharton Research Data Services, November 2026.
+
+Cohen, L., Diether, K. and Malloy, C. (2013) 'Misvaluing innovation', *Review of Financial Studies*, 26(3), pp. 635--666.
+
+Fama, E.F. and French, K.R. (2015) 'A five-factor asset pricing model', *Journal of Financial Economics*, 116(1), pp. 1--22.
+
+French, K.R. (2026) *Fama-French factors*. Accessed via Wharton Research Data Services, November 2026.
+
+Hirshleifer, D., Hsu, P.-H. and Li, D. (2013) 'Innovative efficiency and stock returns', *Journal of Financial Economics*, 107(3), pp. 632--654.
+
+IFI Claims Patent Services (2020) *2019 Top 50*. Available at: <https://www.ificlaims.com/rankings/top-50-2019/> (Accessed: November 2026).
+
+S&P Global Market Intelligence (2026) *Compustat North America, Fundamentals Annual*. Accessed via Wharton Research Data Services, November 2026.
+
+Wharton Research Data Services (2026) *WRDS US Patents*. Accessed November 2026.
+
+\closereferences
