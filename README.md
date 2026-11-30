@@ -52,9 +52,8 @@ The final sample contains 24,154 firm-year observations from 4,333 U.S. companie
 ## Repository Contents
 
 - `report.Rmd` – Full R Markdown report
-- `report.pdf` – Final report
 - `poster.Rmd` – Poster source code
-- `poster.pdf` – Final research poster
+- `index.html`
 
 ## Authors
 
